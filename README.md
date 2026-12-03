@@ -1,0 +1,118 @@
+# mini-agent 🕷️
+
+一个以**爬虫能力为核心**的命令行小 Agent，参考 DeepSeek 开源 harness 的极简风格实现：
+`用户提问 → LLM 决策 → 调用工具 → 结果回喂 → 循环` 的经典 Agent 循环，外加一套
+**不依赖 LLM 也能跑**的直连爬虫命令。
+
+> 课程作业项目 · 欢迎互相学习，觉得有用请顺手点个 Star ⭐
+
+## ✨ 核心特性
+
+| 模块 | 说明 | 亮点 |
+|---|---|---|
+| `web_search` | **多搜索后端融合** | 同时调用 DuckDuckGo(库)、DuckDuckGo HTML 版(纯爬虫)、Bing(纯爬虫) 三个后端，并发查询 → URL 归一化去重 → 轮流交错合并 → 关键词重叠度重排 |
+| `web_fetch` | 网页抓取 | 编码自动识别、正文降噪(去 script/nav/footer)、HTML → Markdown 结构化输出，类似 Jina Reader 的极简实现 |
+| `crawl_site` | 站点爬虫 | BFS 广度优先、同域限制、深度/页数双限制、遵守 robots.txt |
+| Agent 循环 | function calling | 手写 OpenAI 兼容工具调用循环，不依赖 openai SDK，全程可见工具调用 trace |
+| CLI 聊天 | 命令行交互 | rich 渲染、多轮对话记忆、直连命令免 Token 可用 |
+
+## 🚀 快速开始
+
+```bash
+pip install -r requirements.txt
+
+# 1) 免 Token 直连命令 (不配置任何 Key 即可使用)
+python main.py /search "Python 爬虫教程"
+python main.py /fetch https://github.com/openai/openai-python
+python main.py /crawl https://books.toscrape.com
+
+# 2) 完整聊天模式 (Agent 自动决定何时搜索/抓取/爬站)
+#    Windows PowerShell:
+setx LLM_API_KEY "sk-你的key"
+#    或 Linux/macOS:
+export LLM_API_KEY="sk-你的key"
+python main.py
+```
+
+## 🔑 Token 配置（支持 agent2api 反代）
+
+本项目使用 **OpenAI 兼容协议**，纯 `requests` 直连，任何中转都可用。
+三种配置方式（优先级：环境变量 > `config.json` > 默认值）：
+
+```bash
+# 方式一: 环境变量
+export LLM_BASE_URL="https://api.deepseek.com/v1"   # 换成你的 agent2api 反代地址
+export LLM_API_KEY="sk-xxxx"
+export LLM_MODEL="deepseek-chat"
+
+# 方式二: 在项目根目录新建 config.json (已被 .gitignore 排除, 不会泄露)
+```
+
+```json
+{
+  "llm_base_url": "https://api.deepseek.com/v1",
+  "llm_api_key": "sk-xxxx",
+  "llm_model": "deepseek-chat"
+}
+```
+
+> 没有配置 Key 时程序会自动降级：聊天模式关闭，但 `/search` `/fetch` `/crawl` 直连命令照常可用。
+
+## 🏗️ 项目结构
+
+```
+mini-agent/
+├── main.py                  # CLI 聊天入口 (聊天模式 + 直连命令)
+├── config.py                # 配置中心 (环境变量 / config.json / 默认值)
+├── agent/
+│   ├── core.py              # ★ Agent 核心循环 (harness)
+│   ├── llm.py               # OpenAI 兼容客户端 (纯 requests, 可接 agent2api)
+│   └── tools/
+│       ├── registry.py      # 工具注册中心 (JSON Schema + 分发)
+│       ├── web_search.py    # ★ 多后端搜索融合
+│       ├── web_fetch.py     # 网页抓取 → Markdown
+│       └── crawler.py       # BFS 站点爬虫 (robots.txt)
+├── requirements.txt
+└── README.md
+```
+
+## 🔄 Agent 工作流程
+
+```
+用户提问
+   │
+   ▼
+┌──────────┐   需要联网?    ┌─────────────┐
+│   LLM    │──是──────────▶│  工具执行    │
+│ (决策)   │◀──结果回喂────│ web_search  │  最多循环 5 轮
+└──────────┘               │ web_fetch   │
+   │ 否                    │ crawl_site  │
+   ▼                       └─────────────┘
+最终回答 (含来源链接)
+```
+
+聊天模式下可以清楚看到每一步工具调用过程（类似 deepseek harness 的 trace 输出）：
+
+```
+你 > 帮我查一下 requests 库最新版本号
+⚡ 调用工具 web_search {"query": "requests python 最新版本"}
+✔ web_search 完成 搜索 [requests python 最新版本] 共 6 条...
+⚡ 调用工具 web_fetch {"url": "https://pypi.org/project/requests/"}
+✔ web_fetch 完成 标题: requests · PyPI...
+```
+
+## 🧪 多后端搜索融合策略
+
+1. **并发查询**：三个后端线程池并发，单个后端失败不影响整体（容错降级）；
+2. **URL 归一化去重**：小写域名 + 剥离 `utm_*`/`spm`/`from` 等跟踪参数；
+3. **轮流交错合并**（round-robin）：保证每个引擎的结果公平混排，不被单一引擎霸屏；
+4. **重排打分**：`关键词重叠度 × 2 + 多引擎命中数 × 1.5`，被多个引擎同时命中的结果更靠前。
+
+## ⚠️ 免责声明
+
+本项目仅用于课程学习。使用爬虫功能时请遵守目标网站的 `robots.txt` 与服务条款，
+控制请求频率，勿用于任何违法或商业用途。
+
+## 📄 License
+
+MIT

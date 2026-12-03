@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+"""
+mini-agent 配置
+优先级: 环境变量 > config.json > 默认值
+LLM 兼容 OpenAI /chat/completions 协议, 可接 DeepSeek 官方 / agent2api 反代等任意中转
+"""
+import json
+import os
+from pathlib import Path
+
+# 默认配置
+DEFAULTS = {
+    # LLM 相关(聊天/Agent 模式需要)
+    "llm_enabled": True,          # 无 API Key 时自动降级为 False
+    "llm_base_url": "https://api.deepseek.com/v1",  # agent2api 反代只需改这里
+    "llm_api_key": "",            # 环境变量 LLM_API_KEY 或 config.json 填写
+    "llm_model": "deepseek-chat",
+    "max_tool_rounds": 5,         # 单次提问最多允许 Agent 连续调用工具的轮数
+    "max_history": 20,            # 保留的最大对话轮数(防爆上下文)
+
+    # 搜索/抓取相关
+    "search_backends": ["ddgs", "ddg_html", "bing_html"],  # 融合的后端列表
+    "search_top_k": 6,            # 每个后端取前 k 条
+    "fetch_max_chars": 6000,      # web_fetch 返回的最大字符数
+    "fetch_timeout": 15,          # HTTP 超时(秒)
+    "crawl_max_pages": 8,         # 站点爬虫最多抓取页数
+    "crawl_max_depth": 2,         # 站点爬虫最大深度
+    "user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/124.0 Safari/537.36"),
+}
+
+_config = dict(DEFAULTS)
+
+# 1) 读取项目根目录的 config.json (可选, 不提交到 git)
+_cfg_file = Path(__file__).parent / "config.json"
+if _cfg_file.exists():
+    try:
+        _config.update(json.loads(_cfg_file.read_text(encoding="utf-8")))
+    except Exception as e:  # 配置文件损坏不影响主流程
+        print(f"[config] config.json 解析失败, 使用默认配置: {e}")
+
+# 2) 环境变量覆盖
+_env_map = {
+    "LLM_BASE_URL": "llm_base_url",
+    "LLM_API_KEY": "llm_api_key",
+    "LLM_MODEL": "llm_model",
+}
+for env_key, cfg_key in _env_map.items():
+    val = os.environ.get(env_key)
+    if val:
+        _config[cfg_key] = val
+
+# 3) 没有 API Key 则自动关闭 LLM 模式, 仅保留直连工具命令
+if not _config["llm_api_key"]:
+    _config["llm_enabled"] = False
+
+
+def get(key: str):
+    return _config[key]
+
+
+def as_dict() -> dict:
+    return dict(_config)
