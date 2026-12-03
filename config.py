@@ -6,7 +6,14 @@ LLM 兼容 OpenAI /chat/completions 协议, 可接 DeepSeek 官方 / agent2api �
 """
 import json
 import os
+import sys
 from pathlib import Path
+
+# exe 打包后 config.json 存放在 exe 旁边; 源码运行时存放在项目根目录
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).parent
+else:
+    APP_DIR = Path(__file__).parent
 
 # 默认配置
 DEFAULTS = {
@@ -32,8 +39,8 @@ DEFAULTS = {
 
 _config = dict(DEFAULTS)
 
-# 1) 读取项目根目录的 config.json (可选, 不提交到 git)
-_cfg_file = Path(__file__).parent / "config.json"
+# 1) 读取 APP_DIR 下的 config.json (可选, 不提交到 git)
+_cfg_file = APP_DIR / "config.json"
 if _cfg_file.exists():
     try:
         _config.update(json.loads(_cfg_file.read_text(encoding="utf-8")))
@@ -62,3 +69,20 @@ def get(key: str):
 
 def as_dict() -> dict:
     return dict(_config)
+
+
+def update_config(values: dict, persist: bool = False) -> None:
+    """运行时更新配置; persist=True 时写入 config.json (GUI 设置面板使用)"""
+    _config.update(values)
+    if not _config["llm_api_key"]:
+        _config["llm_enabled"] = False
+    elif values.get("llm_api_key"):
+        _config["llm_enabled"] = True
+    if persist:
+        # 只持久化用户可改的字段
+        savable = {k: _config[k] for k in
+                   ("llm_base_url", "llm_api_key", "llm_model")}
+        _cfg_file.write_text(
+            json.dumps(savable, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )

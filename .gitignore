@@ -5,6 +5,11 @@ __pycache__/
 .venv/
 venv/
 
+# PyInstaller 打包产物
+build/
+dist/
+*.spec
+
 # 本地私有配置(含 API Key, 严禁提交)
 config.json
 

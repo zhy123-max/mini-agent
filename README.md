@@ -1,10 +1,20 @@
 # mini-agent 🕷️
 
-一个以**爬虫能力为核心**的命令行小 Agent，参考 DeepSeek 开源 harness 的极简风格实现：
+一个以**爬虫能力为核心**的命令行/桌面小 Agent，参考 DeepSeek 开源 harness 的极简风格实现：
 `用户提问 → LLM 决策 → 调用工具 → 结果回喂 → 循环` 的经典 Agent 循环，外加一套
 **不依赖 LLM 也能跑**的直连爬虫命令。
 
 > 课程作业项目 · 欢迎互相学习，觉得有用请顺手点个 Star ⭐
+
+## 📸 界面预览
+
+**桌面版（双击 mini-agent.exe 即可用）**：
+
+![GUI 主界面](docs/screenshot_main.png)
+
+**多后端融合搜索演示**：
+
+![搜索演示](docs/screenshot_search.png)
 
 ## ✨ 核心特性
 
@@ -18,6 +28,18 @@
 
 ## 🚀 快速开始
 
+### 方式一：Windows 桌面版（推荐，无需装 Python）
+
+双击 `dist/mini-agent.exe` 即可，无需安装任何环境：
+
+- 顶部设置面板填入 LLM 接口地址 / API Key / 模型 → 点"保存设置"（保存到 exe 同目录 `config.json`）；
+- 底部选择模式：💬 聊天模式（Agent 自动决定调哪个工具）/ 🔍 搜索 / 🌐 抓取网页 / 🕷 爬取站点；
+- 输入框回车或点"发送"，工具调用过程实时可见；`/clear` 清空记录。
+
+> exe 支持 `--demo` 参数用于自动化演示：`mini-agent.exe --demo "/search docker tutorial"`
+
+### 方式二：命令行版（源码运行）
+
 ```bash
 pip install -r requirements.txt
 
@@ -27,11 +49,20 @@ python main.py /fetch https://github.com/openai/openai-python
 python main.py /crawl https://books.toscrape.com
 
 # 2) 完整聊天模式 (Agent 自动决定何时搜索/抓取/爬站)
-#    Windows PowerShell:
-setx LLM_API_KEY "sk-你的key"
-#    或 Linux/macOS:
-export LLM_API_KEY="sk-你的key"
 python main.py
+
+# 3) 图形界面版 (源码)
+python gui.py
+```
+
+> 提示：在 Git Bash 下运行时斜杠参数会被路径转换，请加 `MSYS_NO_PATHCONV=1` 前缀或使用不带斜杠的写法；PowerShell/CMD 无此问题。
+
+### 自行打包 exe
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --name mini-agent gui.py
+# 产物在 dist/mini-agent.exe
 ```
 
 ## 🔑 Token 配置（支持 agent2api 反代）
@@ -63,6 +94,7 @@ export LLM_MODEL="deepseek-chat"
 ```
 mini-agent/
 ├── main.py                  # CLI 聊天入口 (聊天模式 + 直连命令)
+├── gui.py                   # ★ 桌面图形界面 (tkinter, 可打包成 exe)
 ├── config.py                # 配置中心 (环境变量 / config.json / 默认值)
 ├── agent/
 │   ├── core.py              # ★ Agent 核心循环 (harness)
@@ -72,6 +104,7 @@ mini-agent/
 │       ├── web_search.py    # ★ 多后端搜索融合
 │       ├── web_fetch.py     # 网页抓取 → Markdown
 │       └── crawler.py       # BFS 站点爬虫 (robots.txt)
+├── docs/                    # 界面截图
 ├── requirements.txt
 └── README.md
 ```
