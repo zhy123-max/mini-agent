@@ -78,6 +78,23 @@ def _light_text(url: str) -> str:
         return f"- (抓取失败) {url}\n  {e}"
 
 
+def _load_robots(start_url: str, parsed) -> RobotFileParser:
+    """抓取并解析 robots.txt; 抓取失败/4xx 视为允许 (很多站点对默认 UA 返回 4xx)"""
+    rp = RobotFileParser()
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        resp = requests.get(f"{base}/robots.txt",
+                            headers={"User-Agent": config.get("user_agent")},
+                            timeout=8)
+        if resp.status_code >= 400:
+            rp.allow_all = True   # 无有效 robots.txt → 允许 (4xx)
+        else:
+            rp.parse(resp.text.splitlines())
+    except Exception:
+        rp.allow_all = True       # 网络异常 → 放行, 由页面级抓取自行容错
+    return rp
+
+
 def crawl_site(start_url: str, max_pages: int | None = None,
                max_depth: int | None = None) -> str:
     """BFS 爬取同域站点, 返回格式化摘要"""
@@ -89,13 +106,7 @@ def crawl_site(start_url: str, max_pages: int | None = None,
         return f"错误: 仅支持 http/https, 收到 {start_url!r}"
     base_host = parsed.netloc
 
-    # robots.txt 礼貌检查(解析失败则视为允许)
-    rp = RobotFileParser()
-    rp.set_url(f"{parsed.scheme}://{base_host}/robots.txt")
-    try:
-        rp.read()
-    except Exception:
-        pass
+    rp = _load_robots(start_url, parsed)
 
     queue = deque([(start_url, 0)])
     visited = {start_url}

@@ -69,11 +69,18 @@ def _search_ddg_html(query: str, top_k: int) -> list[dict]:
                     link = unquote(m.group(1))
             sn = item.select_one(".result__snippet")
             out.append({"title": a.get_text(strip=True), "url": link,
-                        "snippet": sn.get_text(" ", strip=True) if sn else "",
+                        "snippet": _clean_snippet(sn.get_text(" ", strip=True)) if sn else "",
                         "backend": "ddg_html"})
         return out[:top_k]
     except Exception:
         return []
+
+
+def _clean_snippet(s: str) -> str:
+    """清理搜索引擎摘要里的噪声 (日期前缀/阅读更多/多余空白)"""
+    s = re.sub(r"\s+", " ", s or "")
+    s = re.sub(r"^[\d]{4}年[\d]{1,2}月[\d]{1,2}日\s*·\s*", "", s)
+    return s.replace("阅读更多", "").replace("…", "").strip()
 
 
 def _search_bing_html(query: str, top_k: int) -> list[dict]:
@@ -88,13 +95,34 @@ def _search_bing_html(query: str, top_k: int) -> list[dict]:
             a = li.select_one("h2 a")
             if not a or not a.get("href"):
                 continue
+            link = a["href"]
+            # 过滤 Bing 广告/跳转链接 (bing.com/ck/a), 并尝试解出真实 URL
+            if "bing.com/ck/a" in link:
+                real = _decode_bing_redirect(link)
+                if not real:
+                    continue
+                link = real
             sn = li.select_one(".b_caption p") or li.select_one("p")
-            out.append({"title": a.get_text(strip=True), "url": a["href"],
-                        "snippet": sn.get_text(" ", strip=True) if sn else "",
+            out.append({"title": a.get_text(strip=True), "url": link,
+                        "snippet": _clean_snippet(sn.get_text(" ", strip=True)) if sn else "",
                         "backend": "bing_html"})
         return out[:top_k]
     except Exception:
         return []
+
+
+def _decode_bing_redirect(link: str) -> str:
+    """解码 Bing /ck/a 跳转链接里的真实 URL (u=a1<base64url>)"""
+    try:
+        m = re.search(r"[?&]u=a1([^&]+)", link)
+        if not m:
+            return ""
+        b64 = m.group(1).replace("-", "+").replace("_", "/")
+        b64 += "=" * (-len(b64) % 4)
+        import base64
+        return base64.b64decode(b64).decode("utf-8", "ignore")
+    except Exception:
+        return ""
 
 
 _BACKENDS = {
@@ -102,6 +130,11 @@ _BACKENDS = {
     "ddg_html": _search_ddg_html,
     "bing_html": _search_bing_html,
 }
+
+# 文档类查询触发词 -> 触发检索增强(query rewriting)
+_DOC_HINTS = ("documentation", "docs", "官方文档", "文档")
+_DOC_STOP = {"python", "library", "lib", "docs", "documentation", "api",
+             "tutorial", "guide", "package", "module", "the", "of", "for", "and"}
 
 # ---------------------------------------------------------------- 融合逻辑
 
@@ -136,12 +169,13 @@ def fuse_results(all_results: list[list[dict]], query: str) -> list[dict]:
                 item["engines"] = 1
                 merged.append(item)
 
-    # 2) 简单重排: 查询词重叠度 + 多引擎命中加分
+    # 2) 简单重排: 查询词重叠度 + 多引擎命中加分 + URL 命中加分
     tokens = set(re.findall(r"\w+", query.lower()))
     def score(it: dict) -> float:
         text = (it["title"] + " " + it["snippet"]).lower()
         overlap = sum(1 for t in tokens if t in text) / max(len(tokens), 1)
-        return overlap * 2 + it["engines"] * 1.5
+        url_hit = sum(1 for t in tokens if t in it["url"].lower())
+        return overlap * 2 + it["engines"] * 1.5 + url_hit * 1.0
 
     merged.sort(key=score, reverse=True)
     return merged
@@ -149,30 +183,55 @@ def fuse_results(all_results: list[list[dict]], query: str) -> list[dict]:
 
 # ---------------------------------------------------------------- 对外入口
 
-def web_search(query: str, top_k: int | None = None) -> str:
-    """多后端融合搜索, 返回格式化文本(供 Agent 工具/CLI 使用)"""
+def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
+    """多后端融合搜索, 返回结构化结果列表 (问答/评测使用)"""
+    import time
+
     top_k = top_k or config.get("search_top_k")
     backends = [b for b in config.get("search_backends") if b in _BACKENDS]
+    jobs = [(b, _BACKENDS[b], query) for b in backends]
 
-    # 并发调用各后端, 单个失败不影响整体
-    with cf.ThreadPoolExecutor(max_workers=len(backends)) as pool:
-        futures = {pool.submit(_BACKENDS[b], query, top_k): b for b in backends}
-        all_results = []
-        used = []
-        for fut in futures:
+    # 检索增强: 文档类查询自动追加改写查询, 帮助命中官方文档/PyPI
+    # 包名选择: 取查询中非停用词的第一个英文词 (如 "Python requests documentation" -> requests)
+    cands = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9._\-]{2,}", query)
+             if t.lower() not in _DOC_STOP]
+    if cands and any(h in query.lower() for h in _DOC_HINTS):
+        pkg = cands[0]
+        jobs.append(("rewrite", _search_bing_html, f"{pkg} python library docs"))
+
+    # 并发调用各后端, 单个失败不影响整体; 15s 截止时间内谁完成谁参与融合
+    used, all_results = [], []
+    pool = cf.ThreadPoolExecutor(max_workers=len(jobs))
+    futs = {pool.submit(fn, q, top_k): b for b, fn, q in jobs}
+    deadline = time.time() + 15
+    pending = set(futs)
+    while pending and time.time() < deadline:
+        done, pending = cf.wait(pending, timeout=2,
+                                return_when=cf.FIRST_COMPLETED)
+        for f in done:
             try:
-                r = fut.result(timeout=25)
+                r = f.result(timeout=1)
             except Exception:
                 r = []
             if r:
-                used.append(futures[fut])
+                used.append(futs[f])
             all_results.append(r)
+    pool.shutdown(wait=False, cancel_futures=True)
 
     fused = fuse_results(all_results, query)[: top_k * 2]
+    for it in fused:
+        it["_backends_used"] = used
+    return fused
+
+
+def web_search(query: str, top_k: int | None = None) -> str:
+    """多后端融合搜索, 返回格式化文本(供 Agent 工具/CLI 使用)"""
+    fused = web_search_items(query, top_k)
 
     if not fused:
-        return f"搜索 [{query}] 无结果 (可用后端: {', '.join(used) or '无, 全部失败'})"
+        return f"搜索 [{query}] 无结果 (所有后端均失败)"
 
+    used = fused[0].get("_backends_used", [])
     lines = [f"搜索 [{query}] 共 {len(fused)} 条 (后端融合: {', '.join(used)})"]
     for i, it in enumerate(fused, 1):
         lines.append(f"{i}. {it['title']}")
