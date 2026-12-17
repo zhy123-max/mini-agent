@@ -231,7 +231,7 @@ def grade_answer(kq, ans):
 
 # trace 控制标记行(不是真实回答内容)
 _CTRL_MARKERS = re.compile(
-    r"^\[(model_call|model_attempt|garbage_guard|answer_guard|soft_deadline|"
+    r"^\[(model_call|model_attempt|garbage_guard\d*|answer_guard\d*|soft_deadline|"
     r"rounds_exhausted|degrade|query)\]")
 
 

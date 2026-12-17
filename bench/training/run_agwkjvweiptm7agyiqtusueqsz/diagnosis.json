@@ -1,0 +1,14 @@
+[
+ {
+  "trace": "dsh_trace_1797479513980.jsonl",
+  "question": "requests 最新版本是什么",
+  "class": "ok",
+  "answer": "requests 最新版本为 2.32.3。来源: https://pypi.org/project/requests/\n```hb-files\n[{\"path\": \"answer.txt\", \"content\": \"requests 2.32.3\"}]\n```"
+ },
+ {
+  "trace": "dsh_trace_1797479576416.jsonl",
+  "question": "先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor 官",
+  "class": "ok",
+  "answer": "1969-10-15\n\n（图中骰子共 4 颗 → RFC 4《Network Timetable》；正文第 6 项 \"Test messages between UCLA-SRI 10/15/69\"，来源 https://www.rfc-editor.org/rfc/rfc4.txt）"
+ }
+]

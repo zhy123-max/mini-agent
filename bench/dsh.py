@@ -74,10 +74,23 @@ BENCH_SYSTEM = (
     "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;\n"
     "- 最终回答第一句必须直接给出答案结论本身, 严禁以\"已找到/已按索引图/根据检索/"
     "经过搜索\"等过程描述开头;\n"
+    "- 最终回答里绝对禁止出现搜索查询词或关键词组合列表(那属于工具调用, "
+    "不是回答); 信息不足时给出最接近的可查证信息并注明不确定;\n"
     "- 学历类问题必须注明学位层级(本科/学士/硕士/博士等), 不能只说学校和专业;\n"
     "- 人物/统计数据类问题, 若检索片段含有具体数字, 直接引用该数字并注明出处;\n"
     "- 财务数据类问题, 优先搜索并抓取 财经媒体报道(新浪财经/东方财富/阿思达克aastocks/富途/雪球), "
     "新闻稿摘要常含具体数字;\n"
+    "- 港股公司财报精确数字: 用 web_fetch 按披露易接口三步走——"
+    "① https://www1.hkexnews.hk/search/prefix.do?callback=cb&lang=ZH&type=A&name=<股票代码>&market=SEHK "
+    "从返回 JSON 里取 stockId; "
+    "② https://www1.hkexnews.hk/search/titleSearchServlet.do?sortDir=0&sortByOptions=DateTime&category=0"
+    "&market=SEHK&stockId=<stockId>&documentType=-1&fromDate=<YYYYMMDD>&toDate=<YYYYMMDD>&title="
+    "&searchType=1&t1code=-2&t2Gcode=-2&t2code=-2&rowRange=40&lang=ZH "
+    "在返回 JSON 里找 业绩公告/中期報告 的 FILE_LINK; "
+    "③ web_fetch https://www1.hkexnews.hk<FILE_LINK> 得公告全文(PDF自动转文本), "
+    "在损益表/非IFRS调节表里找所需科目;\n"
+    "- 知乎/社区用户统计类数据: 优先采信能查到的最新主页快照或数据集类页面的数字, "
+    "忽略旧年份媒体报道的过时数据; 若检索到互相矛盾的数字, 以日期最新的为准;\n"
     "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
     "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
@@ -484,10 +497,23 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
         def _looks_like_query(l):
             if len(l) > 30 or l.endswith(("。", "！", "？", "，", ";", "；")):
                 return False
-            has_assert = re.search(r"(是|为|共|约|达|对应|等于|提出|来自|列入|→|->|：|:|、|，)", l)
-            return not has_assert
+            # 疑问词优先: 是谁/什么/多少 等是查询特征
+            if re.search(r"(是谁|是什么|多少|哪些|哪一|如何|怎么)", l):
+                return True
+            # 断言特征: 是/为/对应/箭头/冒号/顿号/逗号 → 答案语句
+            if re.search(r"(是|为|共|约|达|对应|等于|来自|列入|→|->|：|:|、|，)", l):
+                return False
+            return True
         if len(lines) >= 2 and len(t) < 200 and all(_looks_like_query(l) for l in lines[:4]):
             return True
+    # 单行中文查询堆叠: 中文短语+数字代码拼接、无断言词/标点、含查询特征词
+    single = t.strip()
+    if (len(lines) == 1 and len(single) < 60 and re.search(r"\s", single)
+            and len(re.findall(r"[\u4e00-\u9fff]", single)) > len(single) * 0.4
+            and not re.search(r"(是|为|对应|：|:|、|，|。|→|->|10\^|万|亿|%)", single)
+            and re.search(r"(学历|毕业|大学|简介|背景|是谁|什么|多少|公告|业绩|开支|"
+                          r"出处|提出|资料|简历|留美|留学)", single)):
+        return True
     # 4) 内心权衡/商量文本(模型自言自语, 不是答案)
     if re.match(r"^(尝试|再试|可以再|不如|或许|或者|我需要|让我|先搜索|再搜索|"
                 r"试试搜索|我再|我要不要|是否应该)", t) and len(t) < 300:
@@ -610,6 +636,7 @@ def main():
         # 二次守卫: 仍像报错就用兜底
         if _looks_like_error_answer(final):
             final = local_fallback(prompt, trace)
+        trace.assistant("[final] " + final[:2000])  # 记录实际提交的最终答案
 
         outputs = extract_and_write_files(final, cwd)
         final = _HB_FILES.sub("", final).strip()  # 回答文本里移除文件标记

@@ -74,6 +74,22 @@ def _tag_to_md(tag: Tag, base_url: str) -> str:
     return children
 
 
+def _pdf_to_text(data: bytes) -> str:
+    """PDF 二进制转文本: pdfminer(带 CMap)优先, pypdf 兜底"""
+    import io
+    try:
+        from pdfminer.high_level import extract_text
+        return extract_text(io.BytesIO(data))
+    except Exception:
+        pass
+    try:
+        from pypdf import PdfReader
+        r = PdfReader(io.BytesIO(data))
+        return "\n".join((p.extract_text() or "") for p in r.pages)
+    except Exception:
+        return ""
+
+
 def fetch_markdown(url: str, max_chars: int | None = None) -> str:
     """抓取 URL 并转为 Markdown 正文, 失败返回错误说明文本"""
     max_chars = max_chars or config.get("fetch_max_chars")
@@ -104,6 +120,20 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
         return (f"[图片文件 {ctype}] 无法转换为文本。"
                 "图片应作为附件由多模态模型直接查看, 请勿抓取图片链接。")
     resp.content  # 触发下载
+
+    # PDF 文件: 提取文本(财报公告/公告 PDF 常见)
+    raw = resp.content or b""
+    if (ctype.startswith("application/pdf") or raw[:5] == b"%PDF-"):
+        txt = _pdf_to_text(raw)
+        if txt.strip():
+            txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+            head = f"PDF文档: {url}\n\n"
+            full = head + txt[: max_chars]
+            if len(txt) > max_chars:
+                full += (f"\n\n...(已截断, 原文 {len(txt)} 字符, "
+                         f"展示前 {max_chars} 字符)")
+            return full
+        return "抓取失败: PDF 文本提取失败"
 
     # 编码处理: 优先响应头 charset, 其次自动探测
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":

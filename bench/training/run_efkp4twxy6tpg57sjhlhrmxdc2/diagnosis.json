@@ -1,0 +1,87 @@
+[
+ {
+  "trace": "dsh_trace_1797481473839.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": false,
+  "missing": [
+   "5,733/5733/573/5.73"
+  ],
+  "answer": "[model_call] ok (via proxy)",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481547158.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "邵艾伦/Alan",
+   "伊利诺伊/UIUC"
+  ],
+  "answer": "经检索，未能确证“喝大水、练薄肌、睡大觉”的最早提出者身份：公开可查的中文网页（搜索引擎、百科、新闻）均无该说法出处的权威记录，仅有健身圈内流传，多被归于某抖音健身博主，但无实名与学历佐证；因此其学历（本科/硕士/博士等）无法核实，不做编造。",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481603646.jsonl",
+  "name": "preflight/unknown",
+  "prompt": "先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor 官网的对应文档，再用网",
+  "pass": null,
+  "missing": [],
+  "answer": "1969-10-15",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481617344.jsonl",
+  "name": "Q_UNESCO",
+  "prompt": "请根据索引图找到联合国教科文组织世界遗产中心的项目页面。查出列入世界遗产名录的年份、该项目的名录编号，以及项目说明中提到",
+  "pass": true,
+  "missing": [],
+  "answer": "项目页: whc.unesco.org/en/list/1714（北京中轴线 Beijing Central Axis）；列入世界遗产名录年份：2024年（第46届世界遗产大会，2024年7月27日）；名录编号：1714；描述理想都城布局的中国古籍：《考工记》（《周礼·考工记》）。来源: https",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481681540.jsonl",
+  "name": "Q_SI",
+  "prompt": "按索引图找到国际计量大会的决议。10^27 和 10^-30 分别对应哪个英文词头、哪个 SI 符号？符号大小写须准确。",
+  "pass": true,
+  "missing": [],
+  "answer": "答案（第27届国际计量大会 2022 年 决议3《关于扩展 SI 词头范围》）：\n\n- **10^27 → ronna，符号 R**（大写）\n- **10^-30 → quecto，符号 q**（小写）\n\n（同一决议还规定：10^-27 → ronto，符号 r；10^30 → quetta，符号 ",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481707441.jsonl",
+  "name": "Q_ZHIHU",
+  "prompt": "截止到 2026年12月9日，知乎大v赵泠共计回答多少个问题？",
+  "pass": false,
+  "missing": [
+   "21477/21,477"
+  ],
+  "answer": "\"赵泠\" 知乎 回答数 万 简介\n\n赵泠 知乎 答主 回答了三万多个问题",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481839500.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": false,
+  "missing": [
+   "5,733/5733/573/5.73"
+  ],
+  "answer": "MiniMax 上半年 营收1.17亿美元 经调整净亏损2.93亿美元 上市开支",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797481909457.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "邵艾伦/Alan",
+   "伊利诺伊/UIUC",
+   "本科/学士/undergrad/bachelor/留美"
+  ],
+  "answer": "[fallback] 根据本轮检索结果(节选):\n1. 喝（汉语文字）_百度百科\n摘要: 喝（拼音：hē、hè、yè）为汉语一级通用规范汉字（常用字） [6]，此字最早形体为《说文解字》小篆。 据《说文》，喝义为“\n2. 喝hē、hè、yè - 漢典\n摘要: 《後漢書·卷四五·張酺傳》： 「被矢貫咽",
+  "class": "ok"
+ }
+]

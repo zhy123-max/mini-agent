@@ -1,0 +1,6 @@
+{
+ "max_rounds": 6,
+ "soft_deadline": 115,
+ "fetch_timeout": 10,
+ "notes": "由 auto_train 自动维护"
+}

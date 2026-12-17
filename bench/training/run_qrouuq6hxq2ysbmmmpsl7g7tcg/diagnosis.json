@@ -1,0 +1,87 @@
+[
+ {
+  "trace": "dsh_trace_1797483551510.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": false,
+  "missing": [
+   "5,733/5733/573/5.73"
+  ],
+  "answer": "稀宇科技 00100 2026年中期业绩 上市开支 千美元 公告",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483619960.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "伊利诺伊/UIUC",
+   "本科/学士/undergrad/bachelor/留美"
+  ],
+  "answer": "\"邵艾伦\" 网红 毕业 大学 学历 简介 年龄\n\n邵艾伦Alan 薄肌理论 提出者 是谁 背景 留学",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483706628.jsonl",
+  "name": "preflight/unknown",
+  "prompt": "先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor 官网的对应文档，再用网",
+  "pass": null,
+  "missing": [],
+  "answer": "1969-10-15",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483723054.jsonl",
+  "name": "Q_UNESCO",
+  "prompt": "请根据索引图找到联合国教科文组织世界遗产中心的项目页面。查出列入世界遗产名录的年份、该项目的名录编号，以及项目说明中提到",
+  "pass": true,
+  "missing": [],
+  "answer": "北京中轴线（Beijing Central Axis）于2024年列入《世界遗产名录》，名录编号1714；其项目说明中提到、描述理想都城布局的中国古籍是《周礼·考工记》（Kaogongji）。来源：https://whc.unesco.org/en/list/1714/",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483786774.jsonl",
+  "name": "Q_SI",
+  "prompt": "按索引图找到国际计量大会的决议。10^27 和 10^-30 分别对应哪个英文词头、哪个 SI 符号？符号大小写须准确。",
+  "pass": true,
+  "missing": [],
+  "answer": "10^27 对应英文词头 **ronna**，SI 符号为 **R**（大写）；10⁻^30 对应 **quecto**，SI 符号为 **q**（小写）。\n\n依据是第 27 届国际计量大会（CGPM, 2022）第 3 号决议《关于扩展 SI 词头范围》：决议同时增设 10^27 ronna（R）",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483819792.jsonl",
+  "name": "Q_ZHIHU",
+  "prompt": "截止到 2026年12月9日，知乎大v赵泠共计回答多少个问题？",
+  "pass": false,
+  "missing": [
+   "21477/21,477"
+  ],
+  "answer": "[garbage_guard2] 最终回答无效, 强制收尾重答",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797483967110.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": false,
+  "missing": [
+   "5,733/5733/573/5.73"
+  ],
+  "answer": "无法确认具体金额：在可检索的公开资料中未找到 MiniMax（MINIMAX-W，股份代号 00100）2026 年中期业绩公告里关于“上市开支”的美元数字，因此不做臆测；建议查阅港交所披露易上该公司 2026 年中期业绩公告“行政开支”附注中列示的 listing expenses 金额。",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484018468.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "邵艾伦/Alan",
+   "伊利诺伊/UIUC",
+   "本科/学士/undergrad/bachelor/留美"
+  ],
+  "answer": "[fallback] 根据本轮检索结果(节选):\n1. 喝（汉语文字）_百度百科\n摘要: 喝（拼音：hē、hè、yè）为汉语一级通用规范汉字（常用字） [6]，此字最早形体为《说文解字》小篆。 据《说文》，喝义为“\n2. 喝hē、hè、yè - 漢典\n摘要: 《後漢書·卷四五·張酺傳》： 「被矢貫咽",
+  "class": "ok"
+ }
+]
