@@ -61,11 +61,19 @@ BENCH_SYSTEM = (
     "- 维基百科/知乎/UNESCO官网/instagram 等站点在国内网络不可达或拒绝爬虫, "
     "不要直接抓取它们, 用搜索摘要或国内新闻/百科源; "
     "查知乎用户数据可搜索其主页链接或昵称+回答数, 360/搜狗等国内引擎的收录快照里常带主页数据;\n"
+    "- 搜索技巧: 网络流行语/梗/理论名等新词必须用英文双引号精确匹配(如 \"薄肌理论\"), "
+    "否则会被分词拆散(如'薄肌'拆成'薄'返回字典页); "
+    "中文人名搜索若结果全是字典/姓氏词条, 换 360 引擎并带上网名或音译名"
+    "(如 '邵艾伦Alan'); 查到理论名后, 再搜'人名+留美/学历/毕业'交叉验证;\n"
+    "- 百度百科/今日头条/知乎专栏直接抓取会被反爬(403/空页), 改用搜索摘要或"
+    "新浪财经/腾讯新闻/华商网等国内媒体原文;\n"
     "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
     "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), 简短完整, "
     "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;\n"
+    "- 最终回答第一句必须直接给出答案结论本身, 严禁以\"已找到/已按索引图/根据检索/"
+    "经过搜索\"等过程描述开头;\n"
     "- 学历类问题必须注明学位层级(本科/学士/硕士/博士等), 不能只说学校和专业;\n"
     "- 人物/统计数据类问题, 若检索片段含有具体数字, 直接引用该数字并注明出处;\n"
     "- 财务数据类问题, 优先搜索并抓取 财经媒体报道(新浪财经/东方财富/阿思达克aastocks/富途/雪球), "
@@ -458,12 +466,12 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     if re.search(r"</?think>|<tool[a-z_]*>|\[web_search\]|\[web_fetch\]", t):
         return True
     # 2) 题目是中文但答案主体是英文思考(纯符号/数字答案除外)
-    if re.search(r"10\^|×10|\d{2,}", t) and not re.search(
-            r"(search|fetch|tool|answer|question|try)", t, re.I):
-        return False
     q_zh = len(re.findall(r"[\u4e00-\u9fff]", prompt or ""))
     a_zh = len(re.findall(r"[\u4e00-\u9fff]", t))
     if q_zh > 10 and a_zh < len(t) * 0.2:
+        if re.search(r"10\^|×10|\d{2,}", t) and not re.search(
+                r"(search|fetch|tool|answer|question|try)", t, re.I):
+            return False
         return True
     # 3) 查询建议垃圾: 多行以 ? / ？ 结尾的查询词、无陈述句
     lines = [l.strip() for l in t.splitlines() if l.strip()]
@@ -471,6 +479,10 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
         qmarks = sum(1 for l in lines if l.endswith(("?", "？", "…", "...")))
         if qmarks >= 2 or all(re.search(r"(出处|来源|梗|是什么|多少)", l) for l in lines):
             return True
+    # 4) 内心权衡/商量文本(模型自言自语, 不是答案)
+    if re.match(r"^(尝试|再试|可以再|不如|或许|或者|我需要|让我|先搜索|再搜索|"
+                r"试试搜索|我再|我要不要|是否应该)", t) and len(t) < 300:
+        return True
     return False
 
 

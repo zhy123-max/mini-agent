@@ -229,6 +229,23 @@ def grade_answer(kq, ans):
     return (not missing), missing
 
 
+# trace 控制标记行(不是真实回答内容)
+_CTRL_MARKERS = re.compile(
+    r"^\[(model_call|model_attempt|garbage_guard|answer_guard|soft_deadline|"
+    r"rounds_exhausted|degrade|query)\]")
+
+
+def _final_answer(lines):
+    """取最后一条实质 assistant 记录(跳过控制标记)"""
+    for e in reversed(lines):
+        if e.get("role") != "assistant":
+            continue
+        c = (e.get("content") or "").strip()
+        if c and not _CTRL_MARKERS.match(c):
+            return c
+    return ""
+
+
 def grade_traces(run_id):
     """对本地轨迹逐题评分, 输出诊断报告"""
     d = TRAINING_DIR / run_id
@@ -242,11 +259,10 @@ def grade_traces(run_id):
             except Exception:
                 continue
             users = [e.get("content") or "" for e in lines if e.get("role") == "user"]
-            assistants = [e.get("content") or "" for e in lines
-                          if e.get("role") == "assistant"]
-            if not users or not assistants:
+            final = _final_answer(lines)
+            if not users or not final:
                 continue
-            prompt, final = users[0], assistants[-1]
+            prompt = users[0]
             kq = _match_question(prompt)
             if not kq:
                 results.append({"trace": f.name, "name": "preflight/unknown",
