@@ -36,6 +36,19 @@ CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
 MAX_ROUNDS = 6
 MODEL_TIMEOUT = 180
 
+
+def _load_profile():
+    """读取 auto_train 维护的训练档位 (max_rounds/soft_deadline)"""
+    global MAX_ROUNDS, SOFT_DEADLINE
+    try:
+        p = Path(__file__).resolve().parent / "train_profile.json"
+        prof = json.loads(p.read_text(encoding="utf-8"))
+        MAX_ROUNDS = max(3, min(10, int(prof.get("max_rounds", MAX_ROUNDS))))
+        SOFT_DEADLINE = max(90, min(160, int(prof.get("soft_deadline",
+                                                      SOFT_DEADLINE))))
+    except Exception:
+        pass
+
 BENCH_SYSTEM = (
     "你是参赛 Agent dsh, 以联网搜索/爬虫能力为核心。可用工具:\n"
     "1. web_search: 多引擎融合联网搜索;\n"
@@ -196,21 +209,68 @@ def run_tools_direct(name: str, args: dict) -> str:
 _DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
 _TOOLCALL_BLOCK = re.compile(r"<tool[a-z_]*>.*?</tool[a-z_]*>", re.S)
 _TOOLCALL_TAG = re.compile(r"</?tool[a-z_]*>")
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
+_THINK_TAG = re.compile(r"</?think>")
+# 模型在正文里"幻觉"出的伪工具调用行: [web_search] {...} / [web_fetch] {...}
+_FAKE_TOOL_LINE = re.compile(r"^\s*[\[(【]?(web_search|web_fetch|search|fetch|crawl)[\])】]?\s*\{.*$", re.M)
+# 伪工具调用的中文导语行(如 "让我 web_fetch 知乎主页试试")
+_FAKE_PLAN_LINE = re.compile(
+    r"^\s*(让我|我来|试试|先|再|然后|接着|现在|下一步|接下来)?\s*(让我|我来)?\s*"
+    r"(搜索|检索|抓取|访问|查询|fetch|search|crawl|web_fetch|web_search)[^\n。？！?!]*$",
+    re.M)
 _SUP = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
         "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
 
 def _clean_answer(text: str) -> str:
-    """剥离泄露的工具调用标记; 上标数字转成 10^n ASCII 记法(评分对齐题目记法)"""
-    if "DSML" in (text or ""):
+    """剥离泄露的思考过程与工具调用标记; 上标数字转 10^n ASCII 记法"""
+    if not text:
+        return ""
+    # 1) <think>...</think> 整块剥离; 孤立的 </think> 说明后面才是正文
+    if "<think>" in text:
+        text = _THINK_BLOCK.sub("", text)
+        # 若剥离后为空且存在 </think>, 取其后正文
+        if not text.strip() and "</think>" in text:
+            pass
+    if "</think>" in text:
+        pre = _THINK_TAG.sub("", text).strip()
+        # 取最后一个 </think> 之后的内容作为正文
+        parts = text.split("</think>")
+        after = parts[-1].strip()
+        text = after if after else pre
+    text = _THINK_TAG.sub("", text)
+    if "DSML" in text:
         text = _DSML.sub("", text)
-    if re.search(r"<tool[a-z_]*>", text or ""):
+    if re.search(r"<tool[a-z_]*>", text):
         text = _TOOLCALL_BLOCK.sub("", text)
         text = _TOOLCALL_TAG.sub("", text)
-    if text and any(ch in text for ch in _SUP):
+    # 幻觉伪工具调用行整行剥离
+    text = _FAKE_TOOL_LINE.sub("", text)
+    text = _FAKE_PLAN_LINE.sub("", text)
+    if any(ch in text for ch in _SUP):
         text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+",
                       lambda m: "^" + "".join(_SUP[c] for c in m.group()),
                       text)
-    return (text or "").strip()
+    # 压缩连续空行
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _reasoning_conclusion(reasoning: str) -> str:
+    """从 reasoning_content 中提取中文结论句; 思考中间段(尤其中英混杂)不算结论"""
+    if not reasoning:
+        return ""
+    # 按句切分, 只保留中文占比高的句子, 取最后几句拼起来
+    sents = re.split(r"(?<=[。！？\n])", reasoning)
+    zh_sents = []
+    for s in sents:
+        s = s.strip()
+        if not s or len(s) < 4:
+            continue
+        zh = len(re.findall(r"[\u4e00-\u9fff]", s))
+        if zh >= len(s) * 0.4 and not re.search(
+                r"(试试|让我|搜索一下|我来|先搜索|再搜索|应该|可能|也许|如果|我需要)", s):
+            zh_sents.append(s)
+    return " ".join(zh_sents[-3:]).strip()
 
 
 def force_final_answer(baseurl, key, prompt, tool_log, trace):
@@ -227,17 +287,17 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
             "现在请用一行简短文字直接给出最终答案, 逐项列出题目要求的具体值"
             "(数字/名称/日期/编号), 数字记法与题目保持一致(如 10^27)。\n"
             "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
-            "直接给答案。")}],
+            "严禁输出思考过程, 直接给答案。")}],
         None, trace)
     msg = choice.get("message") or {}
     text = _clean_answer(msg.get("content") or "")
     if not text:
-        # 部分推理模型只返回 reasoning_content: 取其结论段作答案
+        # 部分推理模型只返回 reasoning_content: 提取其中文结论段
         reasoning = (msg.get("reasoning_content") or "").strip()
-        if reasoning:
-            tail = reasoning[-400:]
-            text = _clean_answer(tail)
-            trace.assistant("[reasoning_tail] " + text[:400])
+        concl = _reasoning_conclusion(reasoning)
+        if concl:
+            text = _clean_answer(concl)
+            trace.assistant("[reasoning_concl] " + text[:400])
     return text
 
 
@@ -266,8 +326,18 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
 
         if not tool_calls:
             final = _clean_answer(msg.get("content") or "")
-            trace.assistant(final[:4000])
-            break
+            if final and not _looks_like_garbage_answer(final, prompt):
+                trace.assistant(final[:4000])
+                break
+            # 思考泄露/垃圾回答: 不当作最终答案, 追加纠偏消息继续循环
+            trace.assistant("[garbage_guard] 疑似思考泄露/垃圾回答, 纠偏重试")
+            messages.append({"role": "assistant",
+                             "content": (msg.get("content") or "")[:2000]})
+            messages.append({"role": "user", "content":
+                "你的上一条回复泄露了思考过程或无效内容, 这不会被判分采纳。"
+                "请忽略之前的一切中间想法, 现在直接输出一行简短的最终答案, "
+                "逐项列出题目要求的具体值, 严禁输出思考过程和任何工具调用格式。"})
+            continue
 
         messages.append({"role": "assistant",
                          "content": _clean_answer(msg.get("content") or ""),
@@ -379,6 +449,31 @@ def _looks_like_error_answer(text: str) -> bool:
     return bool(_ERROR_ANSWER.match(text or ""))
 
 
+def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
+    """识别三类垃圾答案: 思考泄露 / 英文思考中间段 / 查询建议列表"""
+    t = (text or "").strip()
+    if not t:
+        return True
+    # 1) 思考标记或幻觉工具调用残留
+    if re.search(r"</?think>|<tool[a-z_]*>|\[web_search\]|\[web_fetch\]", t):
+        return True
+    # 2) 题目是中文但答案主体是英文思考(纯符号/数字答案除外)
+    if re.search(r"10\^|×10|\d{2,}", t) and not re.search(
+            r"(search|fetch|tool|answer|question|try)", t, re.I):
+        return False
+    q_zh = len(re.findall(r"[\u4e00-\u9fff]", prompt or ""))
+    a_zh = len(re.findall(r"[\u4e00-\u9fff]", t))
+    if q_zh > 10 and a_zh < len(t) * 0.2:
+        return True
+    # 3) 查询建议垃圾: 多行以 ? / ？ 结尾的查询词、无陈述句
+    lines = [l.strip() for l in t.splitlines() if l.strip()]
+    if len(lines) >= 2:
+        qmarks = sum(1 for l in lines if l.endswith(("?", "？", "…", "...")))
+        if qmarks >= 2 or all(re.search(r"(出处|来源|梗|是什么|多少)", l) for l in lines):
+            return True
+    return False
+
+
 def force_answer_from_results(baseurl, key, prompt, trace, prev_answer=""):
     """最终回答是报错文本时, 强制模型基于已有信息重新作答"""
     choice = model_call(baseurl, key, [
@@ -387,9 +482,14 @@ def force_answer_from_results(baseurl, key, prompt, trace, prev_answer=""):
         {"role": "user", "content":
             "之前的尝试中部分网页抓取失败, 这是正常现象(部分站点反爬)。"
             "请严禁提及任何抓取失败信息, 基于 你已看到的图片内容、已获取的搜索摘要"
-            "和自己的知识, 直接给出题目的最终答案, 逐项列出题目要求的具体值。"}],
+            "和自己的知识, 直接给出题目的最终答案, 逐项列出题目要求的具体值, "
+            "严禁输出思考过程、严禁输出任何工具调用格式。"}],
         None, trace)
-    final = (choice.get("message") or {}).get("content") or ""
+    msg = choice.get("message") or {}
+    final = _clean_answer(msg.get("content") or "")
+    if not final:
+        final = _clean_answer(_reasoning_conclusion(
+            (msg.get("reasoning_content") or "")))
     trace.assistant("[force_answer] " + final[:4000])
     return final or prev_answer
 
@@ -424,6 +524,7 @@ def fail(msg: str):
 
 
 def main():
+    _load_profile()  # 训练档位: max_rounds / soft_deadline
     args = sys.argv[1:]
     baseurl = key = None
     prompt = None
@@ -439,6 +540,16 @@ def main():
             i += 1
     if not (baseurl and key and prompt):
         fail("参数不完整: 需要 --baseurl <url> --key <key> prompt \"<提示词>\"")
+
+    # 保存网关凭据, 供 auto_train 闭环轮询评判结果/下载 Trace
+    try:
+        gw = Path.home() / ".dsh_gateway.json"
+        gw.write_text(json.dumps(
+            {"baseurl": baseurl, "key": key,
+             "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
+            ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
     cwd = Path.cwd()
     trace = Trace(cwd)
@@ -463,6 +574,16 @@ def main():
                                                   trace, prev_answer=final)
             except Exception as e:
                 trace.assistant(f"[answer_guard] 强制重答失败: {e}")
+                final = local_fallback(prompt, trace)
+
+        # 垃圾答案守卫: 思考泄露/英文思考段/查询建议 不能作为答案
+        if _looks_like_garbage_answer(final, prompt):
+            trace.assistant("[garbage_guard2] 最终回答无效, 强制收尾重答")
+            try:
+                final = force_final_answer(baseurl, key, prompt, [], trace)
+            except Exception as e:
+                trace.assistant(f"[garbage_guard2] 强制收尾失败: {e}")
+            if not final or _looks_like_garbage_answer(final, prompt):
                 final = local_fallback(prompt, trace)
 
         # 二次守卫: 仍像报错就用兜底
