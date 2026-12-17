@@ -55,6 +55,8 @@ BENCH_SYSTEM = (
     "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;\n"
     "- 学历类问题必须注明学位层级(本科/学士/硕士/博士等), 不能只说学校和专业;\n"
     "- 人物/统计数据类问题, 若检索片段含有具体数字, 直接引用该数字并注明出处;\n"
+    "- 财务数据类问题, 优先搜索并抓取 财经媒体报道(新浪财经/东方财富/阿思达克aastocks/富途/雪球), "
+    "新闻稿摘要常含具体数字;\n"
     "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
     "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
@@ -192,14 +194,16 @@ def run_tools_direct(name: str, args: dict) -> str:
 
 
 _DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
-_TOOLCALL_BLOCK = re.compile(r"<tool_call>.*?</tool_call>", re.S)
+_TOOLCALL_BLOCK = re.compile(r"<tool[a-z_]*>.*?</tool[a-z_]*>", re.S)
+_TOOLCALL_TAG = re.compile(r"</?tool[a-z_]*>")
 
 def _clean_answer(text: str) -> str:
-    """剥离泄露的工具调用标记 (DeepSeek DSML / 通用 <tool_call> XML)"""
+    """剥离泄露的工具调用标记 (DeepSeek DSML / <tool_call> / <tool_search> 等)"""
     if "DSML" in (text or ""):
         text = _DSML.sub("", text)
-    if "<tool_call>" in (text or ""):
+    if re.search(r"<tool[a-z_]*>", text or ""):
         text = _TOOLCALL_BLOCK.sub("", text)
+        text = _TOOLCALL_TAG.sub("", text)
     return (text or "").strip()
 
 
