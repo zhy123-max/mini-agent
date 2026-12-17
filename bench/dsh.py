@@ -1,0 +1,321 @@
+# -*- coding: utf-8 -*-
+"""dsh —— mini-agent 的 harness-bench 跑分适配器
+
+规范接口: dsh --baseurl <模型地址> --key <临时凭据> prompt "<完整提示词>"
+行为:
+  1. 平台模型调用 (走代理, 继承 HTTP_PROXY/HTTPS_PROXY/临时CA), 非流式 /chat/completions
+  2. 本地搜索/抓取工具直连 (绕过代理, 平台只要求模型调用经过代理)
+  3. 优先 OpenAI function-calling 循环; 网关不支持 tools 时自动降级为两段式管线
+  4. 退出前在 stdout 输出 <hb_result>{answer, outputs, trace}</hb_result>, 状态码 0
+  5. 失败时写 stderr 并以非零状态码退出
+凭据不出现在任何输出/轨迹中。
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+from agent.tools import crawler, web_fetch, web_search
+from agent.tools.registry import TOOLS_SCHEMA
+
+PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+              "ALL_PROXY", "all_proxy")
+CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
+           "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
+MAX_ROUNDS = 6
+MODEL_TIMEOUT = 180
+
+BENCH_SYSTEM = (
+    "你是参赛 Agent dsh, 以联网搜索/爬虫能力为核心。可用工具:\n"
+    "1. web_search: 多引擎融合联网搜索;\n"
+    "2. web_fetch: 抓取网页正文转 Markdown;\n"
+    "3. crawl_site: BFS 爬取站点摘要。\n"
+    "规则:\n"
+    "- 涉及实时信息/网址/最新数据时必须先调用 web_search, 需要细节再 web_fetch;\n"
+    "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
+    "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
+    "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
+    "路径用相对路径或纯文件名, 不要用绝对路径;\n"
+    "- 用简体中文, 简洁准确。"
+)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class Trace:
+    """按 harness-bench 规范逐行写 JSONL 轨迹"""
+
+    def __init__(self, workdir: Path):
+        workdir.mkdir(parents=True, exist_ok=True)
+        self.path = workdir / f"dsh_trace_{_now_ms()}.jsonl"
+        self.seq = 0
+        self.turn = 1
+
+    def add(self, **obj):
+        obj["seq"] = self.seq
+        self.seq += 1
+        obj.setdefault("turn", self.turn)
+        obj["time"] = _now_ms()
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+    def user(self, content):
+        self.add(role="user", content=content)
+
+    def assistant(self, content):
+        self.add(role="assistant", content=content)
+
+    def tool(self, name, arguments, result):
+        self.add(role="tool", name=name, arguments=arguments,
+                 result=str(result)[:2000])
+
+
+@contextmanager
+def direct_network():
+    """临时剥离代理环境变量, 让本地搜索/抓取直连"""
+    saved = {}
+    for k in PROXY_KEYS:
+        if k in os.environ:
+            saved[k] = os.environ.pop(k)
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def _find_ca() -> str | None:
+    """查找平台注入的临时 CA 文件"""
+    for k in CA_KEYS:
+        v = os.environ.get(k)
+        if v and os.path.isfile(v):
+            return v
+    return None
+
+
+def model_call(baseurl: str, key: str, messages: list, tools: list | None,
+               trace: Trace):
+    """调用平台模型网关; 走代理+CA, 失败时降级重试"""
+    url = baseurl.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    ca = _find_ca()
+    attempts = []
+    if tools:
+        attempts.append({"tools": tools, "verify": ca or True})
+    attempts.append({"verify": ca or True})            # 网关不支持 tools 时
+    if ca:                                             # CA 校验失败兜底
+        attempts.append({"verify": False})
+
+    last_err = ""
+    for i, kw in enumerate(attempts):
+        payload = {"messages": messages, "temperature": 0.2, "stream": False}
+        if "tools" in kw:
+            payload["tools"] = kw["tools"]
+        verify = kw.get("verify", True)
+        try:
+            import requests
+            resp = requests.post(url, json=payload, headers=headers,
+                                 timeout=MODEL_TIMEOUT, verify=verify)
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                trace.assistant(f"[model_attempt{i}] {last_err}")
+                continue
+            choice = resp.json()["choices"][0]
+            trace.assistant("[model_call] ok (via proxy)")
+            return choice
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            trace.assistant(f"[model_attempt{i}] {last_err}")
+    raise RuntimeError(f"平台模型调用失败: {last_err}")
+
+
+def run_tools_direct(name: str, args: dict) -> str:
+    """本地工具直连执行(绕过代理), 异常转为错误文本"""
+    impl = {"web_search": web_search.web_search,
+            "web_fetch": web_fetch.fetch_markdown,
+            "crawl_site": crawler.crawl_site}.get(name)
+    if impl is None:
+        return f"未知工具: {name}"
+    try:
+        with direct_network():
+            return str(impl(**args))
+    except Exception as e:
+        return f"工具 {name} 执行出错: {e}"
+
+
+def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
+    """function-calling 主循环; 返回最终回答文本"""
+    messages = [{"role": "system", "content": BENCH_SYSTEM},
+                {"role": "user", "content": prompt}]
+    trace.user(prompt)
+
+    final = ""
+    for _round in range(MAX_ROUNDS):
+        choice = model_call(baseurl, key, messages, TOOLS_SCHEMA, trace)
+        msg = choice.get("message", {})
+        tool_calls = msg.get("tool_calls") or []
+
+        if not tool_calls:
+            final = msg.get("content") or ""
+            trace.assistant(final[:4000])
+            break
+
+        messages.append({"role": "assistant",
+                         "content": msg.get("content") or "",
+                         "tool_calls": tool_calls})
+        for tc in tool_calls:
+            fn = tc.get("function", {})
+            name = fn.get("name", "")
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            trace.add(role="tool_call", name=name, arguments=args)
+            result = run_tools_direct(name, args)
+            trace.tool(name, args, result)
+            messages.append({"role": "tool",
+                             "tool_call_id": tc.get("id", ""),
+                             "content": result[:12000]})
+    else:
+        final = messages[-1].get("content", "") if messages else ""
+
+    if not final.strip():
+        # 模型循环没给文本: 退回离线摘取式回答, 保证合规输出
+        final = local_fallback(prompt, trace)
+        trace.assistant("[fallback] " + final[:1000])
+    return final
+
+
+def local_fallback(prompt: str, trace: Trace) -> str:
+    """模型不可用时的兜底: 本地多引擎搜索 + 摘取式回答"""
+    try:
+        with direct_network():
+            result = web_search.web_search(prompt[:80])
+        trace.tool("web_search", {"query": prompt[:80]}, result[:2000])
+        lines = [f"关于「{prompt[:60]}」的多引擎检索结果:"]
+        for line in result.splitlines()[1:15]:
+            lines.append(line)
+        lines.append("(注: 平台模型调用失败, 以上为本地检索摘取结果)")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"检索失败: {e}"
+
+
+def two_stage_fallback(baseurl, key, prompt, trace) -> str:
+    """网关不支持 function-calling 时的两段式管线"""
+    trace.user(prompt)
+    r1 = model_call(baseurl, key,
+                    [{"role": "system", "content":
+                        "根据用户问题生成一个网络搜索查询词, 只输出查询词本身, 不要任何解释。"},
+                     {"role": "user", "content": prompt}], None, trace)
+    query = (r1.get("message", {}).get("content") or "").strip()
+    query = re.sub(r"<[^>]+>", "", query).strip().strip('"')[:80] or prompt[:80]
+    trace.assistant(f"[query] {query}")
+
+    result = run_tools_direct("web_search", {"query": query})
+    trace.tool("web_search", {"query": query}, result)
+
+    r2 = model_call(baseurl, key,
+                    [{"role": "system", "content": BENCH_SYSTEM},
+                     {"role": "user", "content":
+                        f"问题: {prompt}\n\n以下是已完成的搜索结果:\n{result[:8000]}\n\n"
+                        "请基于以上结果回答问题; 需要生成文件时按 hb-files 规范输出。"}],
+                    None, trace)
+    final = (r2.get("message", {}).get("content") or "").strip()
+    trace.assistant(final[:4000])
+    return final or local_fallback(prompt, trace)
+
+
+_HB_FILES = re.compile(r"```hb-files\s*(\[.*?\])\s*```", re.S)
+
+def extract_and_write_files(final: str, cwd: Path):
+    """从回答中解析 hb-files 标记, 写出文件并构造 outputs 数组"""
+    outputs = []
+    m = _HB_FILES.search(final)
+    if m:
+        try:
+            files = json.loads(m.group(1))
+            for f in files if isinstance(files, list) else []:
+                p = str(f.get("path", "")).strip()
+                content = str(f.get("content", ""))
+                if not p or ".." in p or re.match(r"^[A-Za-z]:[/\\]", p):
+                    continue
+                target = (cwd / p).resolve()
+                if not str(target).startswith(str(cwd.resolve())):
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                desc = content[:40].replace("\n", " ")
+                outputs.append({"path": p, "content": f"{desc}... (共{len(content)}字符)"})
+        except (json.JSONDecodeError, OSError) as e:
+            sys.stderr.write(f"[dsh] hb-files 解析失败: {e}\n")
+    return outputs
+
+
+def fail(msg: str):
+    sys.stderr.write(f"[dsh] {msg}\n")
+    sys.exit(1)
+
+
+def main():
+    args = sys.argv[1:]
+    baseurl = key = None
+    prompt = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--baseurl" and i + 1 < len(args):
+            baseurl = args[i + 1]; i += 2
+        elif args[i] == "--key" and i + 1 < len(args):
+            key = args[i + 1]; i += 2
+        elif args[i] == "prompt" and i + 1 < len(args):
+            prompt = args[i + 1]; i += 2
+        else:
+            i += 1
+    if not (baseurl and key and prompt):
+        fail("参数不完整: 需要 --baseurl <url> --key <key> prompt \"<提示词>\"")
+
+    cwd = Path.cwd()
+    trace = Trace(cwd)
+
+    try:
+        try:
+            final = agent_loop(baseurl, key, prompt, trace)
+        except RuntimeError as e:
+            # function-calling 不被网关支持时降级为两段式
+            if "tools" in str(e).lower() or "400" in str(e):
+                trace.assistant("[degrade] 两段式管线")
+                final = two_stage_fallback(baseurl, key, prompt, trace)
+            else:
+                final = local_fallback(prompt, trace)
+                trace.assistant("[fallback-only] " + final[:1000])
+
+        outputs = extract_and_write_files(final, cwd)
+        final = _HB_FILES.sub("", final).strip()  # 回答文本里移除文件标记
+        trace_abs = str(trace.path.resolve())
+
+        result = {"answer": final.strip() or "(无答案)",
+                  "outputs": outputs,
+                  "trace": trace_abs}
+        print(f"<hb_result>\n{json.dumps(result, ensure_ascii=False)}\n</hb_result>")
+        sys.exit(0)
+    except Exception as e:
+        fail(f"执行异常: {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    main()

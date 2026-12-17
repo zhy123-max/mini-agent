@@ -1,0 +1,10 @@
+09:04:56.062926 http.c:1033             == Info: Could not find host github.com in the .netrc file; using defaults
+09:04:56.069442 http.c:1033             == Info: Host github.com:443 was resolved.
+09:04:56.069442 http.c:1033             == Info: IPv6: (none)
+09:04:56.069442 http.c:1033             == Info: IPv4: 127.0.0.1
+09:04:56.070571 http.c:1033             == Info:   Trying 127.0.0.1:443...
+09:04:56.070571 http.c:1033             == Info: schannel: disabled automatic use of client certificate
+09:04:56.073572 http.c:1033             == Info: ALPN: curl offers http/1.1
+09:04:56.078577 http.c:1033             == Info: schannel: next InitializeSecurityContext failed: CRYPT_E_NO_REVOCATION_CHECK (0x80092012) - 吊销功能无法检查证书是否吊销。
+09:04:56.078577 http.c:1033             == Info: closing connection #0
+fatal: unable to access 'https://github.com/zhy123-max/mini-agent.git/': schannel: next InitializeSecurityContext failed: CRYPT_E_NO_REVOCATION_CHECK (0x80092012) - 吊销功能无法检查证书是否吊销。
