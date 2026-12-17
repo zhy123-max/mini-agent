@@ -231,6 +231,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
         if time.time() - started > SOFT_DEADLINE:
             trace.assistant("[soft_deadline] 时间将到, 强制收尾")
             final = force_final_answer(baseurl, key, prompt, tool_log, trace)
+            trace.assistant(final[:4000])
             break
 
         choice = model_call(baseurl, key, messages, TOOLS_SCHEMA, trace)
@@ -262,6 +263,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
         # 轮数耗尽: 绝不能拿工具结果当答案, 强制模型给最终回答
         trace.assistant("[rounds_exhausted] 强制收尾")
         final = force_final_answer(baseurl, key, prompt, tool_log, trace)
+        trace.assistant(final[:4000])
 
     if not final.strip():
         final = local_fallback(prompt, trace)
