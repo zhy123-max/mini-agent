@@ -501,8 +501,8 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     q_zh = len(re.findall(r"[\u4e00-\u9fff]", prompt or ""))
     a_zh = len(re.findall(r"[\u4e00-\u9fff]", t))
     if q_zh > 10 and a_zh < len(t) * 0.2:
-        if re.search(r"10\^|×10|\d{2,}", t) and not re.search(
-                r"(search|fetch|tool|answer|question|try)", t, re.I):
+        if (len(t) <= 80 and re.search(r"10\^|×10|\d{2,}", t)
+                and not re.search(r"(search|fetch|tool|answer|question|try)", t, re.I)):
             return False
         return True
     # 3) 查询建议垃圾: 多行以 ? / ？ 结尾的查询词、无陈述句
@@ -537,6 +537,14 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
                 r"试试搜索|我再|我要不要|是否应该|指令说|规则说|提示词|按指令|"
                 r"题目说|先试一次|信息不足)", t) and len(t) < 400:
         return True
+    # 5) 把搜索词+搜索链接当成答案(如 '"人名" 知乎 大V https://www.so.com/s?q=...')
+    if re.search(r"https?://\S*(so\.com/s\?|bing\.com/search\?|baidu\.com/s\?|"
+                 r"google\.com/search\?|sogou\.com/web\?|zhihu\.com/search|"
+                 r"weibo\.com/.*search)", t):
+        rest = re.sub(r"https?://\S+", " ", t)
+        rest = re.sub(r"[\s\"'“”‘’【】\[\]()（）]+", "", rest)
+        if len(rest) < 40 and not re.search(r"(是|为|共|答|对应|→|：|,|，|。|！)", rest):
+            return True
     return False
 
 

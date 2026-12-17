@@ -73,11 +73,18 @@ def run_bench(rerun=True):
     cmd += ["--", str(DSH)]
     env = dict(__import__("os").environ)
     env["HARNESS_BENCH_ALLOW_INSPECTION"] = "1"
-    p = subprocess.run(
-        cmd,
-        cwd=str(RUN_CWD), capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=1800, env=env)
-    out = (p.stdout or "") + (p.stderr or "")
+    p = None
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(RUN_CWD), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=4200, env=env)
+        out = (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        # 15 题的 v2 单轮可达 35 分钟: 超时也别丢已产出的结果
+        so = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        se = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        out = so + se + "\n[TIMEOUT]"
     (TRAINING_DIR / "last_bench_output.txt").write_text(out, encoding="utf-8")
     m = RUNID_RE.search(out)
     run_id = m.group(0) if m else None
@@ -373,6 +380,11 @@ def cmd_loop(max_iter=1):
 
 
 def main():
+    global DATA_ID
+    if "--data-id" in sys.argv:      # 例如 --data-id websearch-bench@v2
+        k = sys.argv.index("--data-id")
+        if k + 1 < len(sys.argv):
+            DATA_ID = sys.argv[k + 1]
     cmd = sys.argv[1] if len(sys.argv) > 1 else "loop"
     if cmd == "probe":
         run_id = sys.argv[2] if len(sys.argv) > 2 else None
