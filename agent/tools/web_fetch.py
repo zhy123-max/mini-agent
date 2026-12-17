@@ -80,23 +80,30 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
     if not re.match(r"^https?://", url):
         return f"错误: 仅支持 http/https 链接, 收到的是 {url!r}"
 
-    try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": config.get("user_agent"),
-                     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
-            timeout=config.get("fetch_timeout"),
-            stream=True,
-        )
-        resp.raise_for_status()
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if ctype.startswith("image/"):
-            resp.close()
-            return (f"[图片文件 {ctype}] 无法转换为文本。"
-                    "图片应作为附件由多模态模型直接查看, 请勿抓取图片链接。")
-        resp.content  # 触发下载
-    except requests.RequestException as e:
-        return f"抓取失败: {e}"
+    fetch_kwargs = {"headers": {"User-Agent": config.get("user_agent"),
+                                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                    "timeout": config.get("fetch_timeout"),
+                    "stream": True}
+    resp = None
+    for verify in (True, False):
+        try:
+            resp = requests.get(url, verify=verify, **fetch_kwargs)
+            resp.raise_for_status()
+            break
+        except requests.exceptions.SSLError:
+            if verify:       # 证书链失败(自签名/被拦截): 降级不校验重试
+                continue
+            return f"抓取失败: SSL"
+        except requests.RequestException as e:
+            return f"抓取失败: {e}"
+    if resp is None:
+        return "抓取失败: 未知错误"
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if ctype.startswith("image/"):
+        resp.close()
+        return (f"[图片文件 {ctype}] 无法转换为文本。"
+                "图片应作为附件由多模态模型直接查看, 请勿抓取图片链接。")
+    resp.content  # 触发下载
 
     # 编码处理: 优先响应头 charset, 其次自动探测
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
