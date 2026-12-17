@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """工具注册中心: 统一管理 Agent 可用的工具 (OpenAI function-calling schema + 实现函数)"""
-from agent.tools import crawler, web_fetch, web_search
+from agent.tools import crawler, listing, web_fetch, web_search
 
 # ---- 工具实现 ----
 _TOOLS_IMPL = {
     "web_search": web_search.web_search,
     "web_fetch": web_fetch.fetch_markdown,
     "crawl_site": crawler.crawl_site,
+    "crawl_list": listing.crawl_list,
 }
 
 # ---- 描述文件: 发给 LLM 的 JSON Schema ----
@@ -57,6 +58,28 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "起始 URL"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "crawl_list",
+            "description": (
+                "翻页抓取一个网站的列表栏目页(如 通知公告/新闻列表), 自动按 list.htm, list2.htm, "
+                "list3.htm... 翻页, 抽取每条日期+标题, 并按日期区间统计条数。"
+                "专门用于回答'某官网某栏目在某时间段内共发布多少条通知/新闻'这类问题: "
+                "把栏目列表页 URL、起止日期传进来, 一次调用即可得到准确条数与清单。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "列表栏目首页 URL (http(s) 完整链接)"},
+                    "start": {"type": "string", "description": "起始日期 YYYY-MM-DD (含)"},
+                    "end": {"type": "string", "description": "结束日期 YYYY-MM-DD (含)"},
+                    "kw": {"type": "string", "description": "可选: 只统计标题包含该关键词的条目"},
                 },
                 "required": ["url"],
             },

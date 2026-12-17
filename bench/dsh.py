@@ -26,7 +26,7 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
 
-from agent.tools import crawler, web_fetch, web_search
+from agent.tools import crawler, listing, web_fetch, web_search
 from agent.tools.registry import TOOLS_SCHEMA
 
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
@@ -53,7 +53,8 @@ BENCH_SYSTEM = (
     "你是参赛 Agent dsh, 以联网搜索/爬虫能力为核心。可用工具:\n"
     "1. web_search: 多引擎融合联网搜索;\n"
     "2. web_fetch: 抓取网页正文转 Markdown;\n"
-    "3. crawl_site: BFS 爬取站点摘要。\n"
+    "3. crawl_site: BFS 爬取站点摘要;\n"
+    "4. crawl_list: 列表栏目页自动翻页+按日期区间计数(官网通知统计专用)。\n"
     "规则:\n"
     "- 涉及实时信息/网址/最新数据时调用 web_search, 需要细节再 web_fetch;\n"
     "- 每题限时, 节约调用: 通常 1-2 次搜索 + 1-2 次抓取足够, 不要反复搜索;\n"
@@ -96,6 +97,16 @@ BENCH_SYSTEM = (
     "在损益表/非IFRS调节表里找所需科目;\n"
     "- 知乎/社区用户统计类数据: 优先采信能查到的最新主页快照或数据集类页面的数字, "
     "忽略旧年份媒体报道的过时数据; 若检索到互相矛盾的数字, 以日期最新的为准;\n"
+    "- 官网栏目统计类题目(如'进入某学院官网, 统计某时间段内共发布多少条某类通知'): "
+    "① 先用 web_search 搜 '学院名 + 栏目名' 或直接 web_fetch 学院官网首页, 在导航菜单里找到该栏目的"
+    "列表页 URL(列表页的标题就是栏目名, 形如 .../list.htm); "
+    "② 调用 crawl_list(url=列表页URL, start=YYYY-MM-DD, end=YYYY-MM-DD) 一次完成翻页计数; "
+    "③ 最终答案只给数字(如'16 条'), 不要拿搜索摘要的零散条目估数;\n"
+    "- 查某学院/机构在期刊发表的论文第一作者(中文姓名): 用 web_search 搜 '学院名 + 期刊名 + 论文主题' "
+    "或 '论文主题 + 期刊名', 优先打开学院官网新闻/科研动态页(常写明'我院XX团队论文被XX录用/发表, "
+    "第一作者为XX')与论文主页, 两篇论文分别核对第一作者中文姓名;\n"
+    "- 查某大学某场学术报告的实际举行日期: 搜 '学校 + 报告人 + 学术报告' 找到学院官网通知页并 web_fetch 原文, "
+    "以正文里写的'报告时间/时间'为准(通知开头或页脚的发布日不是报告日), 注意区分两者;\n"
     "- 查知乎用户主页数据(回答数/赞同数/粉丝数/文章数): 首选直接抓公开资料接口 —— "
     "先由主页链接确定 url_token(zhihu.com/people/<url_token> 里那段, 如 MarryMea), "
     "再 web_fetch 'https://www.zhihu.com/api/v4/members/<url_token>?include=answer_count,"
@@ -227,7 +238,8 @@ def run_tools_direct(name: str, args: dict) -> str:
     """工具执行: web_search 内部自带直连/代理竞速; 其余工具直连"""
     impl = {"web_search": web_search.web_search,
             "web_fetch": web_fetch.fetch_markdown,
-            "crawl_site": crawler.crawl_site}.get(name)
+            "crawl_site": crawler.crawl_site,
+            "crawl_list": listing.crawl_list}.get(name)
     if impl is None:
         return f"未知工具: {name}"
     try:
