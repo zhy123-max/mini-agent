@@ -33,7 +33,7 @@ PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
               "ALL_PROXY", "all_proxy")
 CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
            "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
-MAX_ROUNDS = 6
+MAX_ROUNDS = 5
 MODEL_TIMEOUT = 180
 
 BENCH_SYSTEM = (
@@ -54,7 +54,7 @@ BENCH_SYSTEM = (
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
     "- 用简体中文, 简洁准确。"
 )
-SOFT_DEADLINE = 140  # 秒, 超过后强制收尾, 保证 180s 限时内合规退出
+SOFT_DEADLINE = 115  # 秒, 超过后强制收尾, 保证 180s 限时内合规退出
 
 
 def _now_ms() -> int:
