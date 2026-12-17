@@ -52,7 +52,9 @@ BENCH_SYSTEM = (
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
     "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), 简短完整, "
-    "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;"
+    "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;\n"
+    "- 学历类问题必须注明学位层级(本科/学士/硕士/博士等), 不能只说学校和专业;\n"
+    "- 人物/统计数据类问题, 若检索片段含有具体数字, 直接引用该数字并注明出处;\n"
     "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
     "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
@@ -271,16 +273,42 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
         trace.assistant(final[:4000])
 
     if not final.strip():
-        final = local_fallback(prompt, trace)
+        final = local_fallback(prompt, trace, tool_log)
         trace.assistant("[fallback] " + final[:1000])
     return final
 
 
-def local_fallback(prompt: str, trace: Trace) -> str:
-    """模型不可用时的兜底: 提取关键词 -> 本地多引擎检索 -> 组合摘要作答"""
+def compose_from_tool_log(tool_log) -> str:
+    """把本轮已收集的搜索结果组合成兜底回答"""
+    lines = []
+    for name, args, result in tool_log:
+        if name != "web_search":
+            continue
+        for block in result.split("\n"):
+            block = block.strip()
+            if re.match(r"^\d+\.\s", block) or block.startswith("摘要"):
+                lines.append(block[:150])
+        if len(lines) >= 6:
+            break
+    if not lines:
+        return ""
+    return ("根据本轮检索结果(节选):\n" + "\n".join(lines[:6]) +
+            "\n(模型最终作答失败, 以上为检索信息节选)")
+
+
+def local_fallback(prompt: str, trace: Trace, tool_log=None) -> str:
+    """模型不可用时的兜底: 先用已收集结果, 再提取关键词重新检索"""
+    if tool_log:
+        composed = compose_from_tool_log(tool_log)
+        if composed:
+            return composed
     try:
         from agent.core import Agent
-        kw = Agent._keywords(prompt) or prompt[:60]
+        kw = Agent._keywords(prompt)
+        # 剥离日期限定词等噪音
+        kw = re.sub(r"截止到?\s*\d{4}年\d{1,2}月(\d{1,2}日)?|截至目前|目前|共计|一共",
+                    " ", kw)
+        kw = re.sub(r"\s+", " ", kw).strip() or prompt[:60]
         with direct_network():
             items = web_search.web_search_items(kw)
         trace.tool("web_search", {"query": kw},
