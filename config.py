@@ -28,7 +28,7 @@ DEFAULTS = {
     # 搜索/抓取相关
     "search_backends": ["bing_html", "so360"],  # 融合的后端列表 (ddgs/ddg_html 国内不可达, 保留在 _BACKENDS 供有外网的环境启用)
     "search_top_k": 6,            # 每个后端取前 k 条
-    "fetch_max_chars": 6000,      # web_fetch 返回的最大字符数
+    "fetch_max_chars": 16000,     # web_fetch 返回的最大字符数(长文博客需要靠后段落)
     "fetch_timeout": 15,          # HTTP 超时(秒)
     "crawl_max_pages": 8,         # 站点爬虫最多抓取页数
     "crawl_max_depth": 2,         # 站点爬虫最大深度

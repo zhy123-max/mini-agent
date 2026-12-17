@@ -43,7 +43,7 @@ def _load_profile():
     try:
         p = Path(__file__).resolve().parent / "train_profile.json"
         prof = json.loads(p.read_text(encoding="utf-8"))
-        MAX_ROUNDS = max(3, min(10, int(prof.get("max_rounds", MAX_ROUNDS))))
+        MAX_ROUNDS = max(3, min(14, int(prof.get("max_rounds", MAX_ROUNDS))))
         SOFT_DEADLINE = max(90, min(160, int(prof.get("soft_deadline",
                                                       SOFT_DEADLINE))))
     except Exception:
@@ -99,7 +99,7 @@ BENCH_SYSTEM = (
     "忽略旧年份媒体报道的过时数据; 若检索到互相矛盾的数字, 以日期最新的为准;\n"
     "- 官网栏目统计类题目(如'进入某学院官网, 统计某时间段内共发布多少条某类通知'): "
     "① 先用 web_search 搜 '学院名 + 栏目名' 或直接 web_fetch 学院官网首页, 在导航菜单里找到该栏目的"
-    "列表页 URL(列表页的标题就是栏目名, 形如 .../list.htm); "
+    "列表页 URL(列表页的标题就是栏目名, 形如 .../list.htm); 若首页导航里没有该栏目, 先找「通知公告/通知」的总列表页(常见形如 tzgg 或 news 的 list 页), 从它的侧边栏/分类标签里找该栏目的链接; "
     "② 调用 crawl_list(url=列表页URL, start=YYYY-MM-DD, end=YYYY-MM-DD) 一次完成翻页计数; "
     "③ 最终答案只给数字(如'16 条'), 不要拿搜索摘要的零散条目估数;\n"
     "- 查某学院/机构在期刊发表的论文第一作者(中文姓名): 用 web_search 搜 '学院名 + 期刊名 + 论文主题' "
@@ -356,7 +356,7 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
 def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     """function-calling 主循环; 返回最终回答文本"""
     import config as _cfg
-    _cfg.update_config({"fetch_timeout": 10})  # 跑分限时环境: 缩短抓取超时
+    _cfg.update_config({"fetch_timeout": 15})  # 跑分限时环境: 抓取超时
 
     started = time.time()
     messages = [{"role": "system", "content": BENCH_SYSTEM},
