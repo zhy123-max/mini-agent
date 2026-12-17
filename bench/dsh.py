@@ -46,12 +46,13 @@ BENCH_SYSTEM = (
     "- 每题限时, 节约调用: 通常 1-2 次搜索 + 1-2 次抓取足够, 不要反复搜索;\n"
     "- 同一 URL 抓取失败后不要换协议重试, 立即换信息源(百科/新闻媒体/聚合页);\n"
     "- 维基百科/知乎/UNESCO官网/instagram 等站点在国内网络不可达或拒绝爬虫, "
-    "不要抓取它们, 直接用搜索摘要或国内新闻/百科源;\n"
+    "不要直接抓取它们, 用搜索摘要或国内新闻/百科源; "
+    "查知乎用户数据可搜索其主页链接或昵称+回答数, 360/搜狗等国内引擎的收录快照里常带主页数据;\n"
     "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
-    "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), "
-    "简短完整, 不要只给链接;\n"
+    "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), 简短完整, "
+    "不要只给链接; 数字记法与题目一致(如 10^27 不要写成 10²⁷), 不用表格;"
     "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
     "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
@@ -189,11 +190,14 @@ def run_tools_direct(name: str, args: dict) -> str:
 
 
 _DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
+_TOOLCALL_BLOCK = re.compile(r"<tool_call>.*?</tool_call>", re.S)
 
 def _clean_answer(text: str) -> str:
-    """剥离 DeepSeek 泄露的工具调用标记"""
+    """剥离泄露的工具调用标记 (DeepSeek DSML / 通用 <tool_call> XML)"""
     if "DSML" in (text or ""):
         text = _DSML.sub("", text)
+    if "<tool_call>" in (text or ""):
+        text = _TOOLCALL_BLOCK.sub("", text)
     return (text or "").strip()
 
 
@@ -206,11 +210,12 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
     choice = model_call(baseurl, key, [
         {"role": "system", "content": BENCH_SYSTEM},
         {"role": "user", "content": user_content(
-            f"题目: {prompt}\n\n以下是已经完成的检索信息:\n{summary}\n\n"
-            "请现在直接给出最终答案: 逐项列出题目要求的具体值"
-            "(数字/名称/日期/编号), 简短完整。\n"
-            "注意: 部分网页抓取失败属正常现象, 不要提及; "
-            "严禁输出任何工具调用格式, 直接给答案。")}],
+            f"题目: {prompt}\n\n以下是已经完成的检索信息(仅供你作答参考, "
+            f"不要在回答里复述它):\n{summary}\n\n"
+            "现在请用一行简短文字直接给出最终答案, 逐项列出题目要求的具体值"
+            "(数字/名称/日期/编号), 数字记法与题目保持一致(如 10^27)。\n"
+            "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
+            "直接给答案。")}],
         None, trace)
     return _clean_answer((choice.get("message") or {}).get("content") or "")
 

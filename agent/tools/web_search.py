@@ -145,10 +145,35 @@ def _decode_bing_redirect(link: str) -> str:
         return ""
 
 
+def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
+    """后端: 360搜索 (国内可达, 对知乎/中文内容收录好)"""
+    s = sess or requests
+    url = "https://www.so.com/s"
+    try:
+        resp = s.get(url, params={"q": query}, timeout=config.get("fetch_timeout"))
+        soup = BeautifulSoup(resp.text, "html.parser")
+        out = []
+        for item in soup.select("li.res-list"):
+            a = item.select_one("h3 a")
+            if not a or not a.get("href"):
+                continue
+            sn = item.select_one(".res-desc, .res-rich, p, span")
+            out.append({"title": a.get_text(strip=True),
+                        "url": a["href"],
+                        "snippet": _clean_snippet(sn.get_text(" ", strip=True)) if sn else "",
+                        "backend": "so360"})
+            if len(out) >= top_k:
+                break
+        return out
+    except Exception:
+        return []
+
+
 _BACKENDS = {
     "ddgs": _search_ddgs,
     "ddg_html": _search_ddg_html,
     "bing_html": _search_bing_html,
+    "so360": _search_360,
 }
 
 # 文档类查询触发词 -> 触发检索增强(query rewriting)
@@ -253,8 +278,8 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
             if r:
                 used.add(futs[f].split("@")[0])
                 all_results.append(r)
-        if used and time.time() > fast_exit:
-            break  # 已有可用结果, 不再等挂起/限流的后端
+        if len(used) >= 2 and time.time() > fast_exit:
+            break  # 已有≥2个后端结果, 不再等挂起/限流的后端
     pool.shutdown(wait=False, cancel_futures=True)
 
     fused = fuse_results(all_results, query)[: top_k * 2]
