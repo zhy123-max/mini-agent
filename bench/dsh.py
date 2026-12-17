@@ -188,6 +188,33 @@ def run_tools_direct(name: str, args: dict) -> str:
         return f"工具 {name} 执行出错: {e}"
 
 
+_DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
+
+def _clean_answer(text: str) -> str:
+    """剥离 DeepSeek 泄露的工具调用标记"""
+    if "DSML" in (text or ""):
+        text = _DSML.sub("", text)
+    return (text or "").strip()
+
+
+def force_final_answer(baseurl, key, prompt, tool_log, trace):
+    """用全新的干净上下文 + 已收集的检索信息, 强制模型直接给最终答案"""
+    summary = "\n".join(
+        f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n{result[:700]}"
+        for name, args, result in tool_log)
+    summary = summary[:8000] or "(无检索结果)"
+    choice = model_call(baseurl, key, [
+        {"role": "system", "content": BENCH_SYSTEM},
+        {"role": "user", "content": user_content(
+            f"题目: {prompt}\n\n以下是已经完成的检索信息:\n{summary}\n\n"
+            "请现在直接给出最终答案: 逐项列出题目要求的具体值"
+            "(数字/名称/日期/编号), 简短完整。\n"
+            "注意: 部分网页抓取失败属正常现象, 不要提及; "
+            "严禁输出任何工具调用格式, 直接给答案。")}],
+        None, trace)
+    return _clean_answer((choice.get("message") or {}).get("content") or "")
+
+
 def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     """function-calling 主循环; 返回最终回答文本"""
     import config as _cfg
@@ -197,17 +224,13 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     messages = [{"role": "system", "content": BENCH_SYSTEM},
                 {"role": "user", "content": user_content(prompt)}]
     trace.user(prompt)
+    tool_log = []  # (name, args, result) —— 供强制收尾使用
 
     final = ""
     for _round in range(MAX_ROUNDS):
         if time.time() - started > SOFT_DEADLINE:
             trace.assistant("[soft_deadline] 时间将到, 强制收尾")
-            choice = model_call(baseurl, key, messages + [
-                {"role": "user", "content":
-                    "时间即将超限。请立即基于以上已获得的信息直接给出最终答案, "
-                    "不要再调用任何工具。"}], None, trace)
-            final = (choice.get("message") or {}).get("content") or ""
-            trace.assistant(final[:4000])
+            final = force_final_answer(baseurl, key, prompt, tool_log, trace)
             break
 
         choice = model_call(baseurl, key, messages, TOOLS_SCHEMA, trace)
@@ -215,12 +238,12 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
         tool_calls = msg.get("tool_calls") or []
 
         if not tool_calls:
-            final = msg.get("content") or ""
+            final = _clean_answer(msg.get("content") or "")
             trace.assistant(final[:4000])
             break
 
         messages.append({"role": "assistant",
-                         "content": msg.get("content") or "",
+                         "content": _clean_answer(msg.get("content") or ""),
                          "tool_calls": tool_calls})
         for tc in tool_calls:
             fn = tc.get("function", {})
@@ -231,14 +254,16 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
                 args = {}
             result = run_tools_direct(name, args)
             trace.tool(name, args, result)
+            tool_log.append((name, args, result))
             messages.append({"role": "tool",
                              "tool_call_id": tc.get("id", ""),
                              "content": result[:6000]})
     else:
-        final = messages[-1].get("content", "") if messages else ""
+        # 轮数耗尽: 绝不能拿工具结果当答案, 强制模型给最终回答
+        trace.assistant("[rounds_exhausted] 强制收尾")
+        final = force_final_answer(baseurl, key, prompt, tool_log, trace)
 
     if not final.strip():
-        # 模型循环没给文本: 退回离线摘取式回答, 保证合规输出
         final = local_fallback(prompt, trace)
         trace.assistant("[fallback] " + final[:1000])
     return final
