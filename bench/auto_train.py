@@ -437,6 +437,9 @@ def main():
         probe_endpoints(run_id)
     elif cmd == "run":
         run_id, _ = run_bench()
+        if not run_id:
+            log("未解析到 run_id(预检可能未通过), 跳过归档")
+            return
         collect_local_traces(run_id, since_ts=time.time() - 7200)
         grade_traces(run_id)
     elif cmd == "grade":
