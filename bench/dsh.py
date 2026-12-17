@@ -295,7 +295,8 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
             "现在请用一行简短文字直接给出最终答案, 逐项列出题目要求的具体值"
             "(数字/名称/日期/编号), 数字记法与题目保持一致(如 10^27)。\n"
             "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
-            "严禁输出思考过程, 直接给答案。")}],
+            "严禁输出思考过程, 严禁输出搜索查询词或关键词组合(哪怕你觉得信息不足, "
+            "也必须基于已有信息给出最佳答案), 直接给答案。")}],
         None, trace)
     msg = choice.get("message") or {}
     text = _clean_answer(msg.get("content") or "")
@@ -478,6 +479,14 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     if len(lines) >= 2:
         qmarks = sum(1 for l in lines if l.endswith(("?", "？", "…", "...")))
         if qmarks >= 2 or all(re.search(r"(出处|来源|梗|是什么|多少)", l) for l in lines):
+            return True
+        # 关键词堆叠型查询建议: 连续多行, 每行都是短语堆叠、无陈述动词、无句末标点
+        def _looks_like_query(l):
+            if len(l) > 30 or l.endswith(("。", "！", "？", "，", ";", "；")):
+                return False
+            has_assert = re.search(r"(是|为|共|约|达|对应|等于|提出|来自|列入|→|->|：|:|、|，)", l)
+            return not has_assert
+        if len(lines) >= 2 and len(t) < 200 and all(_looks_like_query(l) for l in lines[:4]):
             return True
     # 4) 内心权衡/商量文本(模型自言自语, 不是答案)
     if re.match(r"^(尝试|再试|可以再|不如|或许|或者|我需要|让我|先搜索|再搜索|"
