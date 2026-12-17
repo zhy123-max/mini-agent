@@ -86,8 +86,15 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
             headers={"User-Agent": config.get("user_agent"),
                      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
             timeout=config.get("fetch_timeout"),
+            stream=True,
         )
         resp.raise_for_status()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if ctype.startswith("image/"):
+            resp.close()
+            return (f"[图片文件 {ctype}] 无法转换为文本。"
+                    "图片应作为附件由多模态模型直接查看, 请勿抓取图片链接。")
+        resp.content  # 触发下载
     except requests.RequestException as e:
         return f"抓取失败: {e}"
 

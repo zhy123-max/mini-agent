@@ -26,9 +26,30 @@ _HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
+# 跑分环境: 平台代理与直连两路竞速, 会话复用
+_SESSIONS: dict[str, requests.Session] = {}
+
+
+def _get_session(proxy: bool) -> requests.Session:
+    """proxy=False 直连会话(忽略环境代理); True 继承环境代理(平台检查代理)"""
+    key = "proxy" if proxy else "direct"
+    if key not in _SESSIONS:
+        s = requests.Session()
+        s.trust_env = proxy  # False -> 完全无视环境代理, True -> 继承 HTTP(S)_PROXY
+        s.headers.update(_HEADERS)
+        # 临时 CA (跑分平台可能注入 MITM 证书)
+        for k in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE"):
+            import os
+            v = os.environ.get(k)
+            if v and os.path.isfile(v):
+                s.verify = v
+                break
+        _SESSIONS[key] = s
+    return _SESSIONS[key]
+
 # ---------------------------------------------------------------- 后端实现
 
-def _search_ddgs(query: str, top_k: int) -> list[dict]:
+def _search_ddgs(query: str, top_k: int, sess=None) -> list[dict]:
     """后端 1: DuckDuckGo 库 (pip 包 ddgs)"""
     try:
         from ddgs import DDGS
@@ -48,12 +69,12 @@ def _search_ddgs(query: str, top_k: int) -> list[dict]:
         return []
 
 
-def _search_ddg_html(query: str, top_k: int) -> list[dict]:
+def _search_ddg_html(query: str, top_k: int, sess=None) -> list[dict]:
     """后端 2: 爬取 DuckDuckGo HTML 版结果页 (不依赖任何搜索库)"""
     url = "https://html.duckduckgo.com/html/"
     try:
-        resp = requests.post(url, data={"q": query}, headers=_HEADERS,
-                             timeout=config.get("fetch_timeout"))
+        resp = (sess or requests).post(url, data={"q": query},
+                                        timeout=config.get("fetch_timeout"))
         soup = BeautifulSoup(resp.text, "html.parser")
         out = []
         for item in soup.select("div.result"):
@@ -83,12 +104,11 @@ def _clean_snippet(s: str) -> str:
     return s.replace("阅读更多", "").replace("…", "").strip()
 
 
-def _search_bing_html(query: str, top_k: int) -> list[dict]:
+def _search_bing_html(query: str, top_k: int, sess=None) -> list[dict]:
     """后端 3: 爬取 Bing 搜索结果页 (不依赖任何搜索库)"""
     url = "https://www.bing.com/search?" + urlencode({"q": query, "setmkt": "zh-CN"})
     try:
-        resp = requests.get(url, headers=_HEADERS,
-                            timeout=config.get("fetch_timeout"))
+        resp = (sess or requests).get(url, timeout=config.get("fetch_timeout"))
         soup = BeautifulSoup(resp.text, "html.parser")
         out = []
         for li in soup.select("li.b_algo"):
@@ -184,29 +204,46 @@ def fuse_results(all_results: list[list[dict]], query: str) -> list[dict]:
 # ---------------------------------------------------------------- 对外入口
 
 def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
-    """多后端融合搜索, 返回结构化结果列表 (问答/评测使用)"""
+    """多后端融合搜索, 返回结构化结果列表 (问答/评测使用)
+
+    每个支持会话的后端同时跑 直连 + 环境代理 两路 (跑分平台需走检查代理,
+    本地网络可能直连更快), 谁先返回结果用谁, 全部合并去重融合。
+    """
     import time
 
     top_k = top_k or config.get("search_top_k")
     backends = [b for b in config.get("search_backends") if b in _BACKENDS]
-    jobs = [(b, _BACKENDS[b], query) for b in backends]
+    base_jobs = []  # (backend名, 函数, 实际查询词)
+    for b in backends:
+        base_jobs.append((b, _BACKENDS[b], query))
 
     # 检索增强: 文档类查询自动追加改写查询, 帮助命中官方文档/PyPI
-    # 包名选择: 取查询中非停用词的第一个英文词 (如 "Python requests documentation" -> requests)
+    # 包名选择: 取查询中非停用词的第一个英文词
     cands = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9._\-]{2,}", query)
              if t.lower() not in _DOC_STOP]
     if cands and any(h in query.lower() for h in _DOC_HINTS):
         pkg = cands[0]
-        jobs.append(("rewrite", _search_bing_html, f"{pkg} python library docs"))
+        base_jobs.append(("rewrite", _search_bing_html, f"{pkg} python library docs"))
 
-    # 并发调用各后端, 单个失败不影响整体; 15s 截止时间内谁完成谁参与融合
-    used, all_results = [], []
-    pool = cf.ThreadPoolExecutor(max_workers=len(jobs))
-    futs = {pool.submit(fn, q, top_k): b for b, fn, q in jobs}
-    deadline = time.time() + 15
+    # 展开为 (标签, 函数, 查询词, 会话) —— ddgs 库走自身 httpx, 只跑直连
+    jobs = []
+    for tag, fn, q in base_jobs:
+        if tag == "ddgs":
+            jobs.append((tag, fn, q, None))
+        else:
+            jobs.append((f"{tag}@direct", fn, q, _get_session(False)))
+            jobs.append((f"{tag}@proxy", fn, q, _get_session(True)))
+
+    # 并发执行; 10s 截止, 已有结果且过 4s 提前返回
+    used, all_results = set(), []
+    pool = cf.ThreadPoolExecutor(max_workers=max(len(jobs), 4))
+    futs = {pool.submit(fn, q, top_k, sess): label
+            for label, fn, q, sess in jobs}
+    deadline = time.time() + 10
+    fast_exit = time.time() + 4
     pending = set(futs)
     while pending and time.time() < deadline:
-        done, pending = cf.wait(pending, timeout=2,
+        done, pending = cf.wait(pending, timeout=1.5,
                                 return_when=cf.FIRST_COMPLETED)
         for f in done:
             try:
@@ -214,13 +251,15 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
             except Exception:
                 r = []
             if r:
-                used.append(futs[f])
-            all_results.append(r)
+                used.add(futs[f].split("@")[0])
+                all_results.append(r)
+        if used and time.time() > fast_exit:
+            break  # 已有可用结果, 不再等挂起/限流的后端
     pool.shutdown(wait=False, cancel_futures=True)
 
     fused = fuse_results(all_results, query)[: top_k * 2]
     for it in fused:
-        it["_backends_used"] = used
+        it["_backends_used"] = sorted(used)
     return fused
 
 

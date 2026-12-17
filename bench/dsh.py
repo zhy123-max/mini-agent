@@ -42,13 +42,19 @@ BENCH_SYSTEM = (
     "2. web_fetch: 抓取网页正文转 Markdown;\n"
     "3. crawl_site: BFS 爬取站点摘要。\n"
     "规则:\n"
-    "- 涉及实时信息/网址/最新数据时必须先调用 web_search, 需要细节再 web_fetch;\n"
+    "- 涉及实时信息/网址/最新数据时调用 web_search, 需要细节再 web_fetch;\n"
+    "- 每题限时, 节约调用: 通常 1-2 次搜索 + 1-2 次抓取足够, 不要反复搜索;\n"
+    "- 同一 URL 抓取失败后不要换协议重试, 立即换信息源(百科/新闻媒体/聚合页);\n"
+    "- 若提示词带图片附件, 你可以直接看到图片内容, 按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
+    "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), "
+    "简短完整, 不要只给链接;\n"
     "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
     "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
     "- 用简体中文, 简洁准确。"
 )
+SOFT_DEADLINE = 140  # 秒, 超过后强制收尾, 保证 180s 限时内合规退出
 
 
 def _now_ms() -> int:
@@ -105,6 +111,26 @@ def _find_ca() -> str | None:
     return None
 
 
+_IMG_URL = re.compile(
+    r"(?:!\[[^\]]*\]\((https?://[^\s)]+)\)"
+    r"|(https?://[^\s)\"']+\.(?:png|jpe?g|gif|webp|bmp)(?:\?[^\s)\"']*)?))", re.I)
+
+
+def user_content(prompt: str):
+    """把提示词里的图片附件转成 OpenAI 视觉格式, 让多模态模型直接看图"""
+    imgs = []
+    for m in _IMG_URL.finditer(prompt):
+        u = m.group(1) or m.group(2)
+        if u and u not in imgs:
+            imgs.append(u)
+    if not imgs:
+        return prompt
+    parts = [{"type": "text", "text": prompt}]
+    for u in imgs[:4]:
+        parts.append({"type": "image_url", "image_url": {"url": u}})
+    return parts
+
+
 def model_call(baseurl: str, key: str, messages: list, tools: list | None,
                trace: Trace):
     """调用平台模型网关; 走代理+CA, 失败时降级重试"""
@@ -145,13 +171,15 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
 
 
 def run_tools_direct(name: str, args: dict) -> str:
-    """本地工具直连执行(绕过代理), 异常转为错误文本"""
+    """工具执行: web_search 内部自带直连/代理竞速; 其余工具直连"""
     impl = {"web_search": web_search.web_search,
             "web_fetch": web_fetch.fetch_markdown,
             "crawl_site": crawler.crawl_site}.get(name)
     if impl is None:
         return f"未知工具: {name}"
     try:
+        if name == "web_search":
+            return str(impl(**args))
         with direct_network():
             return str(impl(**args))
     except Exception as e:
@@ -160,12 +188,26 @@ def run_tools_direct(name: str, args: dict) -> str:
 
 def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     """function-calling 主循环; 返回最终回答文本"""
+    import config as _cfg
+    _cfg.update_config({"fetch_timeout": 10})  # 跑分限时环境: 缩短抓取超时
+
+    started = time.time()
     messages = [{"role": "system", "content": BENCH_SYSTEM},
-                {"role": "user", "content": prompt}]
+                {"role": "user", "content": user_content(prompt)}]
     trace.user(prompt)
 
     final = ""
     for _round in range(MAX_ROUNDS):
+        if time.time() - started > SOFT_DEADLINE:
+            trace.assistant("[soft_deadline] 时间将到, 强制收尾")
+            choice = model_call(baseurl, key, messages + [
+                {"role": "user", "content":
+                    "时间即将超限。请立即基于以上已获得的信息直接给出最终答案, "
+                    "不要再调用任何工具。"}], None, trace)
+            final = (choice.get("message") or {}).get("content") or ""
+            trace.assistant(final[:4000])
+            break
+
         choice = model_call(baseurl, key, messages, TOOLS_SCHEMA, trace)
         msg = choice.get("message", {})
         tool_calls = msg.get("tool_calls") or []
@@ -185,12 +227,11 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
-            trace.add(role="tool_call", name=name, arguments=args)
             result = run_tools_direct(name, args)
             trace.tool(name, args, result)
             messages.append({"role": "tool",
                              "tool_call_id": tc.get("id", ""),
-                             "content": result[:12000]})
+                             "content": result[:6000]})
     else:
         final = messages[-1].get("content", "") if messages else ""
 
@@ -232,9 +273,9 @@ def two_stage_fallback(baseurl, key, prompt, trace) -> str:
 
     r2 = model_call(baseurl, key,
                     [{"role": "system", "content": BENCH_SYSTEM},
-                     {"role": "user", "content":
+                     {"role": "user", "content": user_content(
                         f"问题: {prompt}\n\n以下是已完成的搜索结果:\n{result[:8000]}\n\n"
-                        "请基于以上结果回答问题; 需要生成文件时按 hb-files 规范输出。"}],
+                        "请基于以上结果回答问题; 需要生成文件时按 hb-files 规范输出。")}],
                     None, trace)
     final = (r2.get("message", {}).get("content") or "").strip()
     trace.assistant(final[:4000])
