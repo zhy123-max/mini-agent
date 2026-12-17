@@ -241,6 +241,9 @@ _TOOLCALL_BLOCK = re.compile(r"<tool[a-z_]*>.*?</tool[a-z_]*>", re.S)
 _TOOLCALL_TAG = re.compile(r"</?tool[a-z_]*>")
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
 _THINK_TAG = re.compile(r"</?think>")
+# 模型幻觉的 XML 参数块/查询块: <arguments>{...}</arguments> <query>...</query>
+_ARGS_BLOCK = re.compile(r"<(arguments|query|tool_call|function_call)>.*?</\1>", re.S)
+_ARGS_TAG = re.compile(r"</?(arguments|query|tool_call|function_call)>")
 # 模型在正文里"幻觉"出的伪工具调用行: [web_search] {...} / [web_fetch] {...}
 _FAKE_TOOL_LINE = re.compile(r"^\s*[\[(【]?(web_search|web_fetch|search|fetch|crawl)[\])】]?\s*\{.*$", re.M)
 # 伪工具调用的中文导语行(如 "让我 web_fetch 知乎主页试试")
@@ -273,6 +276,9 @@ def _clean_answer(text: str) -> str:
     if re.search(r"<tool[a-z_]*>", text):
         text = _TOOLCALL_BLOCK.sub("", text)
         text = _TOOLCALL_TAG.sub("", text)
+    # 幻觉 XML 参数块/查询块
+    text = _ARGS_BLOCK.sub("", text)
+    text = _ARGS_TAG.sub("", text)
     # 幻觉伪工具调用行整行剥离
     text = _FAKE_TOOL_LINE.sub("", text)
     text = _FAKE_PLAN_LINE.sub("", text)
