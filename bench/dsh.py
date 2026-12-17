@@ -33,7 +33,7 @@ PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
               "ALL_PROXY", "all_proxy")
 CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
            "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
-MAX_ROUNDS = 5
+MAX_ROUNDS = 6
 MODEL_TIMEOUT = 180
 
 BENCH_SYSTEM = (
@@ -196,14 +196,20 @@ def run_tools_direct(name: str, args: dict) -> str:
 _DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
 _TOOLCALL_BLOCK = re.compile(r"<tool[a-z_]*>.*?</tool[a-z_]*>", re.S)
 _TOOLCALL_TAG = re.compile(r"</?tool[a-z_]*>")
+_SUP = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+        "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
 
 def _clean_answer(text: str) -> str:
-    """剥离泄露的工具调用标记 (DeepSeek DSML / <tool_call> / <tool_search> 等)"""
+    """剥离泄露的工具调用标记; 上标数字转成 10^n ASCII 记法(评分对齐题目记法)"""
     if "DSML" in (text or ""):
         text = _DSML.sub("", text)
     if re.search(r"<tool[a-z_]*>", text or ""):
         text = _TOOLCALL_BLOCK.sub("", text)
         text = _TOOLCALL_TAG.sub("", text)
+    if text and any(ch in text for ch in _SUP):
+        text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+",
+                      lambda m: "^" + "".join(_SUP[c] for c in m.group()),
+                      text)
     return (text or "").strip()
 
 
@@ -223,7 +229,16 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
             "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
             "直接给答案。")}],
         None, trace)
-    return _clean_answer((choice.get("message") or {}).get("content") or "")
+    msg = choice.get("message") or {}
+    text = _clean_answer(msg.get("content") or "")
+    if not text:
+        # 部分推理模型只返回 reasoning_content: 取其结论段作答案
+        reasoning = (msg.get("reasoning_content") or "").strip()
+        if reasoning:
+            tail = reasoning[-400:]
+            text = _clean_answer(tail)
+            trace.assistant("[reasoning_tail] " + text[:400])
+    return text
 
 
 def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
