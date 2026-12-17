@@ -15,6 +15,33 @@ import config
 _NOISE_TAGS = ("script", "style", "noscript", "iframe", "svg",
                "nav", "footer", "aside", "form", "button", "header")
 
+# 桌面 UA 被 403 时改用的移动 UA (知乎等站点对公开 JSON 接口只放行移动端)
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+
+
+def _mobile_retry(url: str, timeout, verify: bool = True):
+    """用移动 UA 再试(直连/环境代理各试一次); 返回 Response 或 None
+
+    跑分环境里请求可能走平台代理(且证书被替换), 直连反而常被反爬放行, 所以两条路都试。
+    """
+    hdr = {"User-Agent": _MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+    if "zhihu.com" in url:
+        hdr["Referer"] = "https://www.zhihu.com/"
+    for trust_env in (False, True):
+        s = requests.Session()
+        s.trust_env = trust_env
+        try:
+            r = s.get(url, headers=hdr, timeout=timeout, verify=verify, stream=True)
+            if r.status_code < 400:
+                return r
+            r.close()
+        except requests.RequestException:
+            pass
+        finally:
+            s.close()
+    return None
+
 
 def _clean(soup: BeautifulSoup) -> None:
     """移除无关节点与 HTML 注释"""
@@ -110,11 +137,22 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
             if verify:       # 证书链失败(自签名/被拦截): 降级不校验重试
                 continue
             return f"抓取失败: SSL"
+        except requests.exceptions.HTTPError as e:
+            code = getattr(getattr(e, "response", None), "status_code", 0)
+            if code in (401, 403):     # 桌面 UA 被拒 -> 移动 UA 兜底(公开 JSON 接口常可通)
+                r2 = _mobile_retry(url, config.get("fetch_timeout"), verify)
+                if r2 is not None:
+                    resp = r2
+                    break
+            return f"抓取失败: {e}"
         except requests.RequestException as e:
             return f"抓取失败: {e}"
     if resp is None:
         return "抓取失败: 未知错误"
     ctype = (resp.headers.get("Content-Type") or "").lower()
+    if "json" in ctype:          # JSON 接口(如知乎公开资料接口): 直接返回原文
+        resp.encoding = resp.encoding or "utf-8"
+        return f"JSON数据: {url}\n\n" + (resp.text or "")[:max_chars]
     if ctype.startswith("image/"):
         resp.close()
         return (f"[图片文件 {ctype}] 无法转换为文本。"

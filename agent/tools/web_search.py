@@ -145,14 +145,55 @@ def _decode_bing_redirect(link: str) -> str:
         return ""
 
 
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+
+
+def _search_360_m(query: str, top_k: int, sess=None) -> list[dict]:
+    """后端: 360搜索移动端 (m.so.com)
+
+    PC 端(www.so.com) 在纯 IP 访问时容易被判"访问异常"返回 0 结果,
+    而 m.so.com 走另一套网关, 通常仍可用 —— 作为 PC 端无结果时的自动兜底。
+    """
+    s = sess or requests
+    try:
+        hdr = {"User-Agent": _MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+        resp = s.get("https://m.so.com/s", params={"q": query},
+                     headers=hdr, timeout=config.get("fetch_timeout"))
+        if "访问异常" in resp.text[:3000]:
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+        out = []
+        for item in soup.select("div.res-list, li.res-list"):
+            h = item.select_one("h3.res-title, h3 a")
+            if not h:
+                continue
+            url = (item.get("data-pcurl") or "").strip()
+            if not url.startswith("http"):
+                link = item.select_one("a.alink[href]")
+                url = link["href"] if link else ""
+            if not url.startswith("http"):
+                continue
+            sn = item.select_one("p.g-main, .g-main.summary, p")
+            out.append({"title": h.get_text(" ", strip=True),
+                        "url": url,
+                        "snippet": _clean_snippet(sn.get_text(" ", strip=True)) if sn else "",
+                        "backend": "so360m"})
+            if len(out) >= top_k:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
     """后端: 360搜索 (国内可达, 对知乎/中文内容收录好)"""
     s = sess or requests
     url = "https://www.so.com/s"
+    out = []
     try:
         resp = s.get(url, params={"q": query}, timeout=config.get("fetch_timeout"))
         soup = BeautifulSoup(resp.text, "html.parser")
-        out = []
         for item in soup.select("li.res-list"):
             a = item.select_one("h3 a")
             if not a or not a.get("href"):
@@ -164,9 +205,12 @@ def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
                         "backend": "so360"})
             if len(out) >= top_k:
                 break
-        return out
     except Exception:
-        return []
+        out = []
+    # PC 端被反爬拦截(0 结果)时自动切移动端
+    if not out:
+        return _search_360_m(query, top_k, sess)
+    return out
 
 
 _BACKENDS = {
