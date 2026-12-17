@@ -250,6 +250,34 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
         pkg = cands[0]
         base_jobs.append(("rewrite", _search_bing_html, f"{pkg} python library docs"))
 
+    # 检索增强: 网络梗/理论/流行语类查询, 引擎分词会拆散新词(如'薄肌'→'薄'),
+    # 自动生成 "X理论" 引号精确匹配变体(取引号内短语或中文词组的子串)
+    _SLANG_STOP = ("提出", "出处", "学历", "最早", "这个", "网络", "什么",
+                   "意思", "谁说", "背景", "观点", "口号", "毕业", "大学",
+                   "来源", "作者", "是谁")
+    if any(h in query for h in ("梗", "理论", "出处", "提出者", "教主",
+                                "什么意思", "谁提出")):
+        quoted = re.findall(r"[\"'“”『』「」]([^\"'“”『』「」]{2,})[\"'“”『』「」]",
+                            query)
+        phrases = []
+        for p in quoted:
+            phrases += [w for w in p.split() if len(w) >= 2]
+        if not phrases:
+            phrases = [m for m in re.findall(r"[\u4e00-\u9fff]{2,6}", query)
+                       if not any(s in m for s in _SLANG_STOP)]
+        seen_runs = set()
+        for p in phrases[:3]:
+            for L in (2, 3):
+                for i in range(0, max(len(p) - L + 1, 0)):
+                    run = p[i:i + L]
+                    if run in seen_runs or any(s in run for s in _SLANG_STOP):
+                        continue
+                    seen_runs.add(run)
+                    if len(seen_runs) <= 6:
+                        base_jobs.append(
+                            ("rewrite", _search_bing_html, f'"{run}理论"'))
+                        base_jobs.append(("rewrite", _search_360, f'"{run}理论"'))
+
     # 展开为 (标签, 函数, 查询词, 会话) —— ddgs 库走自身 httpx, 只跑直连
     jobs = []
     for tag, fn, q in base_jobs:

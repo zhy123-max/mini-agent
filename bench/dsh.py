@@ -516,7 +516,8 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
         return True
     # 4) 内心权衡/商量文本(模型自言自语, 不是答案)
     if re.match(r"^(尝试|再试|可以再|不如|或许|或者|我需要|让我|先搜索|再搜索|"
-                r"试试搜索|我再|我要不要|是否应该)", t) and len(t) < 300:
+                r"试试搜索|我再|我要不要|是否应该|指令说|规则说|提示词|按指令|"
+                r"先试一次|信息不足)", t) and len(t) < 400:
         return True
     return False
 
