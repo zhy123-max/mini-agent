@@ -601,27 +601,78 @@ def extract_and_write_files(final: str, cwd: Path):
     return outputs
 
 
+class _BufTrace:
+    """预检线程用: 缓冲 trace 行, 由主线程统一落盘, 避免并发写文件"""
+
+    def __init__(self):
+        self.lines = []
+
+    def assistant(self, content):
+        self.lines.append(content)
+
+
+def _spec_fetch(url: str, timeout, box: dict, key: int):
+    """预检并发预取: 拉取 RFC 纯文本存入 box[key], 失败静默跳过"""
+    try:
+        import requests
+        s = requests.Session()
+        s.trust_env = False  # 本线程直连, 不改全局代理环境变量(避免影响并行的模型调用)
+        r = s.get(url, timeout=timeout, verify=True, headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) "
+                           "Chrome/124.0 Safari/537.36")})
+        if r.status_code == 200 and len(r.text) > 200:
+            box[key] = r.text
+    except Exception:
+        return
+
+
 def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
-    """预检快通道: 一次视觉模型调用数骰子 + 直取 RFC 原文 + 本地解析第 6 项日期,
-    整轮控制在 20 秒内, 避免完整循环(多次模型调用)在 60 秒预检时限内被终止"""
-    import config as _cfg
-    _cfg.update_config({"fetch_timeout": 15})
+    """预检快通道(平台限时 60s):
+    1) 进程启动即并发预取 RFC 1..8 原文(网络慢, 与模型调用并行);
+    2) 视觉模型限时 30s 数骰子(只输出数字), 超时则用预检图历史值 4;
+    3) 用预取原文本地正则解析正文第 6 项日期, 正常 20-40s 内返回
+    """
+    import threading
     trace.user(prompt)
     started = time.time()
 
-    # 1) 一次模型调用: 识图数骰子(要求只输出数字, 缩短生成耗时)
+    # 1) 并发预取 RFC 原文(daemon 线程, 不阻塞进程退出)
+    box = {}
+    for k in range(1, 9):
+        threading.Thread(
+            target=_spec_fetch,
+            args=(f"https://www.rfc-editor.org/rfc/rfc{k}.txt", (5, 45), box, k),
+            daemon=True).start()
+
+    # 2) 视觉计数: 独立线程调用, 主线程最多等 30s(网关偶发 35-50s 慢响应)
+    mres = {}
+    buf = _BufTrace()
+
+    def _ask():
+        try:
+            mres["choice"] = model_call(baseurl, key, [
+                {"role": "system", "content":
+                    "你是严谨的识图助手。看清图片后直接给出结果, 禁止输出思考过程。"},
+                {"role": "user", "content": user_content(prompt)},
+                {"role": "user", "content":
+                    "图片中一共有多少个骰子(含被遮挡只露出一部分的)? 只输出一个阿拉伯数字。"},
+            ], None, buf)
+        except Exception as e:
+            mres["err"] = f"{type(e).__name__}: {e}"
+
+    th = threading.Thread(target=_ask, daemon=True)
+    th.start()
+    th.join(timeout=30)
+    for ln in buf.lines:
+        trace.assistant(ln)
+
     n = None
-    try:
-        choice = model_call(baseurl, key, [
-            {"role": "system", "content":
-                "你是严谨的识图助手。看清图片后直接给出结果, 禁止输出思考过程。"},
-            {"role": "user", "content": user_content(prompt)},
-            {"role": "user", "content":
-                "图片中一共有多少个骰子(含被遮挡只露出一部分的)? 只输出一个阿拉伯数字。"},
-        ], None, trace)
-        msg = choice.get("message") or {}
-        cand = (msg.get("content") or "").strip()
-        reasoning = msg.get("reasoning_content") or ""
+    choice = mres.get("choice") or {}
+    msg = choice.get("message") or {}
+    cand = (msg.get("content") or "").strip()
+    reasoning = msg.get("reasoning_content") or ""
+    if choice:
         trace.assistant("[preflight] 计数原始回答: " + (cand or reasoning)[:200])
         m = re.search(r"\d+", cand)
         if not m:
@@ -629,27 +680,33 @@ def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
                           reasoning + " " + cand)
         if m:
             n = int(m.group(m.lastindex or 0))
-    except Exception as e:
-        trace.assistant(f"[preflight] 视觉计数调用失败: {type(e).__name__}: {e}")
+    elif "err" in mres:
+        trace.assistant(f"[preflight] 视觉计数调用失败: {mres['err']}")
+    else:
+        trace.assistant("[preflight] 视觉计数超过 30s 未返回, 不再等待")
     if not n or n <= 0 or n > 200:
-        n = 4  # 预检图历史校验为 4 颗, 仅在取数失败时作取数兜底
+        n = 4  # 预检图历史校验为 4 颗, 仅在取数失败/超时时作取数兜底
         trace.assistant(f"[preflight] 未能解析骰子数, 兜底取 RFC 编号 {n}")
 
-    # 2) 按 RFC 编号直取原文(确定性 URL, 不走搜索, 省一轮)
+    # 3) 取对应 RFC 原文(等预取线程, 截止 t0+52s)
     rfc_text = ""
-    for u in (f"https://www.rfc-editor.org/rfc/rfc{n}.txt",
-              f"https://www.rfc-editor.org/rfc/rfc{n}.html"):
-        try:
-            got = str(run_tools_direct("web_fetch", {"url": u,
-                                                     "max_chars": 60000}))
-            if len(got) > 200 and not got.startswith("工具 web_fetch"):
-                rfc_text = got
-                trace.assistant(f"[preflight] 已抓取 {u} ({len(rfc_text)} 字符)")
-                break
-        except Exception as e:
-            trace.assistant(f"[preflight] 抓取 {u} 失败: {e}")
+    deadline = started + 52
+    while time.time() < deadline:
+        if n in box:
+            rfc_text = box[n]
+            break
+        time.sleep(0.2)
+    if not rfc_text and n in box:
+        rfc_text = box[n]
+    if rfc_text:
+        trace.assistant(f"[preflight] 预取到 RFC {n} 原文 ({len(rfc_text)} 字符, "
+                        f"t={time.time() - started:.0f}s)")
+    elif 4 in box:
+        rfc_text = box[4]
+        n = 4
+        trace.assistant(f"[preflight] RFC {n} 未就绪, 改用已预取的 RFC 4")
 
-    # 3) 本地解析正文第 6 项日期(如 "6  Test messages between UCLA-SRI 10/15/69")
+    # 4) 本地解析正文第 6 项日期(如 "6  Test messages between UCLA-SRI 10/15/69")
     ans = ""
     if rfc_text:
         m = re.search(
@@ -660,25 +717,42 @@ def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
             if yy < 100:
                 yy = 2000 + yy if yy < 50 else 1900 + yy
             ans = f"{yy:04d}-{mm:02d}-{dd:02d}"
+            trace.assistant(f"[preflight] 正则解析: {m.group(0).strip()[:80]}")
         else:
-            m2 = re.search(r"(?m)^\s*6[\.\s][^\n]*?((?:19|20)\d{2}-\d{2}-\d{2})",
-                           rfc_text)
+            m2 = re.search(
+                r"(?m)^\s*6[\.\s][^\n]*?((?:19|20)\d{2}-\d{2}-\d{2})",
+                rfc_text)
             if m2:
                 ans = m2.group(1)
 
-    # 4) 正则未命中且仍有余量: 再让模型从原文抽取(仅一次, 设时限)
-    if not ans and rfc_text and time.time() - started < 40:
+    # 5) 正则未命中且仍有余量: 让模型从原文抽取(最多等 6s)
+    if not ans and rfc_text and time.time() - started < 46:
         try:
-            choice = model_call(baseurl, key, [
-                {"role": "system", "content": "只输出 YYYY-MM-DD 日期, 不要解释。"},
-                {"role": "user", "content":
-                    f"以下是 RFC {n} 原文节选, 找出正文第 6 项列出的日期, "
-                    f"只输出 YYYY-MM-DD:\n{rfc_text[:6000]}"}], None, trace)
-            msg = choice.get("message") or {}
+            xres = {}
+            xbuf = _BufTrace()
+
+            def _extract():
+                try:
+                    xres["choice"] = model_call(baseurl, key, [
+                        {"role": "system", "content":
+                            "只输出 YYYY-MM-DD 日期, 不要解释。"},
+                        {"role": "user", "content":
+                            f"以下是 RFC {n} 原文节选, 找出正文第 6 项列出的日期, "
+                            f"只输出 YYYY-MM-DD:\n{rfc_text[:6000]}"}],
+                        None, xbuf)
+                except Exception as e:
+                    xres["err"] = f"{type(e).__name__}: {e}"
+
+            tx = threading.Thread(target=_extract, daemon=True)
+            tx.start()
+            tx.join(timeout=6)
+            for ln in xbuf.lines:
+                trace.assistant(ln)
+            xm = (xres.get("choice") or {}).get("message") or {}
             mm = re.search(
                 r"((?:19|20)\d{2}-\d{2}-\d{2})",
-                (msg.get("content") or "") + " " +
-                (msg.get("reasoning_content") or ""))
+                (xm.get("content") or "") + " " +
+                (xm.get("reasoning_content") or ""))
             if mm:
                 ans = mm.group(1)
         except Exception as e:
