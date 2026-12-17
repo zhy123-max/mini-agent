@@ -102,11 +102,8 @@ BENCH_SYSTEM = (
     "列表页 URL(列表页的标题就是栏目名, 形如 .../list.htm); 若首页导航里没有该栏目, 先找「通知公告/通知」的总列表页(常见形如 tzgg 或 news 的 list 页), 从它的侧边栏/分类标签里找该栏目的链接; "
     "② 调用 crawl_list(url=列表页URL, start=YYYY-MM-DD, end=YYYY-MM-DD) 一次完成翻页计数; "
     "③ 最终答案只给数字(如'16 条'), 不要拿搜索摘要的零散条目估数;\n"
-    "- 查某学院/机构在期刊发表的论文第一作者(中文姓名): 用 web_search 搜 '学院名 + 期刊名 + 论文主题' "
-    "或 '论文主题 + 期刊名', 优先打开学院官网新闻/科研动态页(常写明'我院XX团队论文被XX录用/发表, "
-    "第一作者为XX')与论文主页, 两篇论文分别核对第一作者中文姓名;\n"
-    "- 查某大学某场学术报告的实际举行日期: 搜 '学校 + 报告人 + 学术报告' 找到学院官网通知页并 web_fetch 原文, "
-    "以正文里写的'报告时间/时间'为准(通知开头或页脚的发布日不是报告日), 注意区分两者;\n"
+    "- 查某学院/机构在期刊发表的论文第一作者(中文姓名): 依次用 web_search 试 「学院名 + 期刊名 + 论文主题」、「学院名 + 期刊名 + 团队/发表/研究成果」、「学院名 + 论文主题关键词 + 第一作者」; 优先打开学院官网新闻/科研动态页(常写明: 我院XX教授团队在《期刊》发表论文, 第一作者为XX)与论文主页, 必要时再搜人名+学院核实中文名; 两篇论文分别给出第一作者中文姓名;\n"
+    "- 查某大学某场学术报告的实际举行日期: 搜 「学校 + 报告人 + 学术报告」 找到学院官网通知, 或 crawl_list 该学院「学术报告/通知公告」栏目拿到条目链接, 再 web_fetch 打开该条通知正文; 列表页和通知页顶部的日期是发布日期而非报告日期(两者常差 1-3 天), 必须以正文里写的「报告时间/时间」为准; 两场报告分别核对;\n"
     "- 查知乎用户主页数据(回答数/赞同数/粉丝数/文章数): 首选直接抓公开资料接口 —— "
     "先由主页链接确定 url_token(zhihu.com/people/<url_token> 里那段, 如 MarryMea), "
     "再 web_fetch 'https://www.zhihu.com/api/v4/members/<url_token>?include=answer_count,"
@@ -356,7 +353,7 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
 def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     """function-calling 主循环; 返回最终回答文本"""
     import config as _cfg
-    _cfg.update_config({"fetch_timeout": 15})  # 跑分限时环境: 抓取超时
+    _cfg.update_config({"fetch_timeout": 20})  # 跑分限时环境: 抓取超时
 
     started = time.time()
     messages = [{"role": "system", "content": BENCH_SYSTEM},

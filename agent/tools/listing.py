@@ -144,8 +144,9 @@ def crawl_list(url: str, start: str = "", end: str = "", max_pages: int = 60,
              f"区间 {start or '-∞'} ~ {end or '+∞'}{(' 标题含[' + kw + ']') if kw else ''}: 共 {len(sel)} 条"]
     if cnt:
         lines.append("月份分布: " + ", ".join(f"{k}: {cnt[k]}条" for k in sorted(cnt)))
-    for ds, ti, _ in sel[:40]:
-        lines.append(f"- {ds} {ti[:70]}")
+    for ds, ti, href in sel[:40]:
+        lines.append(f"- {ds} {ti[:70]} {href[:90]}")
     if len(sel) > 40:
         lines.append(f"... 其余 {len(sel)-40} 条略")
+    lines.append("提示: 列表上的日期是发布日期; 要报告/活动/通知的实际日期需打开对应链接看正文")
     return "\n".join(lines)

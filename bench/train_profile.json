@@ -1,6 +1,6 @@
 {
  "max_rounds": 12,
  "soft_deadline": 145,
- "fetch_timeout": 15,
- "notes": "v2: 步数12, fetch15s"
+ "fetch_timeout": 20,
+ "notes": "v2: 步数12, fetch20s"
 }
