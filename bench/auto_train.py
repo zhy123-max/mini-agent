@@ -313,14 +313,22 @@ def auto_tune(report):
     prof = load_profile()
     changed = []
     classes = {r["class"] for r in report}
+    graded = [r for r in report if r["pass"] is not None]
+    nfail = sum(1 for r in graded if not r["pass"])
     if "think_leak" in classes or "fake_tool" in classes or "query_suggest" in classes:
-        # 泄露类问题: 收紧软截止前的时间预算, 给强制收尾留更多轮次
         if prof["max_rounds"] < 8:
             prof["max_rounds"] += 1
             changed.append(f"max_rounds->{prof['max_rounds']}")
     if "english_mid" in classes:
-        # 英文思考段: 允许更多纠偏轮
         if prof["soft_deadline"] < 130:
+            prof["soft_deadline"] += 10
+            changed.append(f"soft_deadline->{prof['soft_deadline']}")
+    # 持续有题未通过: 放宽轮数/时间预算, 给多步检索(如港股三步走)留空间
+    if nfail:
+        if prof["max_rounds"] < 8:
+            prof["max_rounds"] += 1
+            changed.append(f"max_rounds->{prof['max_rounds']}")
+        if prof["soft_deadline"] < 140:
             prof["soft_deadline"] += 10
             changed.append(f"soft_deadline->{prof['soft_deadline']}")
     if changed:

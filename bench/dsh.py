@@ -419,7 +419,7 @@ def local_fallback(prompt: str, trace: Trace, tool_log=None) -> str:
         # 剥离日期限定词等噪音
         kw = re.sub(r"截止到?\s*\d{4}年\d{1,2}月(\d{1,2}日)?|截至目前|目前|共计|一共",
                     " ", kw)
-        kw = re.sub(r"\s+", " ", kw).strip() or prompt[:60]
+        kw = re.sub(r"\s+", " ", kw).strip("，,。；;、 \n") or prompt[:60]
         with direct_network():
             items = web_search.web_search_items(kw)
         trace.tool("web_search", {"query": kw},
@@ -501,7 +501,7 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
             if re.search(r"(是谁|是什么|多少|哪些|哪一|如何|怎么)", l):
                 return True
             # 断言特征: 是/为/对应/箭头/冒号/顿号/逗号 → 答案语句
-            if re.search(r"(是|为|共|约|达|对应|等于|来自|列入|→|->|：|:|、|，)", l):
+            if re.search(r"(是|为|共|(?<!纽)约|达|对应|等于|来自|列入|→|->|：|:|、|，)", l):
                 return False
             return True
         if len(lines) >= 2 and len(t) < 200 and all(_looks_like_query(l) for l in lines[:4]):
@@ -517,7 +517,7 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     # 4) 内心权衡/商量文本(模型自言自语, 不是答案)
     if re.match(r"^(尝试|再试|可以再|不如|或许|或者|我需要|让我|先搜索|再搜索|"
                 r"试试搜索|我再|我要不要|是否应该|指令说|规则说|提示词|按指令|"
-                r"先试一次|信息不足)", t) and len(t) < 400:
+                r"题目说|先试一次|信息不足)", t) and len(t) < 400:
         return True
     return False
 

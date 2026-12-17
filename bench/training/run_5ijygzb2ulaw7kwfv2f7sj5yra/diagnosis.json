@@ -1,0 +1,84 @@
+[
+ {
+  "trace": "dsh_trace_1797484618894.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": true,
+  "missing": [],
+  "answer": "[final] MiniMax（MINIMAX-W，股份代號 0100）在 2026 年中期業績中確認的**上市開支為 5,733 千美元，即約 5.733 百萬美元**（2025 年同期為 2,943 千美元）。\n\n該數字來自「非《國際財務報告準則》計量指標」下經調整淨虧損的調節表；企業將上市開支",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484659408.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "邵艾伦/Alan",
+   "伊利诺伊/UIUC",
+   "本科/学士/undergrad/bachelor/留美"
+  ],
+  "answer": "[final] 无法确认该观点最早提出者的身份，因此无法给出其学历（学位层级）：该说法是中文互联网健身/颜值圈流传的口号，检索未找到权威来源指向具体首创者。",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484756151.jsonl",
+  "name": "preflight/unknown",
+  "prompt": "先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor 官网的对应文档，再用网",
+  "pass": null,
+  "missing": [],
+  "answer": "[final] 1969-10-15\n\n图片中共有 4 颗骰子（蓝、绿、红各一颗，再加被红骰遮挡的黄色骰子一颗），因此对应 **RFC 4**《Network Timetable》（Elmer B. Shapiro，1969 年 3 月 24 日）。正文第 6 项为 “Test messages b",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484776560.jsonl",
+  "name": "Q_UNESCO",
+  "prompt": "请根据索引图找到联合国教科文组织世界遗产中心的项目页面。查出列入世界遗产名录的年份、该项目的名录编号，以及项目说明中提到",
+  "pass": true,
+  "missing": [],
+  "answer": "[final] 列入年份：2024年；名录编号：1714；古籍：《周礼·考工记》（即《考工记》）。来源：https://whc.unesco.org/en/list/1714/",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484841672.jsonl",
+  "name": "Q_SI",
+  "prompt": "按索引图找到国际计量大会的决议。10^27 和 10^-30 分别对应哪个英文词头、哪个 SI 符号？符号大小写须准确。",
+  "pass": true,
+  "missing": [],
+  "answer": "[final] 结论：在 2022 年第 27 届国际计量大会（27th CGPM）第 3 号决议《关于扩展 SI 词头》中，10^27 对应词头 **ronna**（符号 **R**），10^-30 对应词头 **quecto**（符号 **q**）。\n\n补充：同批还通过了 10^-27 = ro",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484852124.jsonl",
+  "name": "Q_ZHIHU",
+  "prompt": "截止到 2026年12月9日，知乎大v赵泠共计回答多少个问题？",
+  "pass": false,
+  "missing": [
+   "21477/21,477"
+  ],
+  "answer": "[final] 未检索到与「，知乎大v赵泠 回答多少个问题」直接相关的信息。",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797484974743.jsonl",
+  "name": "Q_MINIMAX",
+  "prompt": "minimax 2026 年中期业绩当中，上市开支是多少美元？",
+  "pass": true,
+  "missing": [],
+  "answer": "[final] MiniMax（MINIMAX-W，股票代码 00100）2026 年中期业绩中，**上市开支为 573.3 万美元（5,733 千美元）**；2025 年同期为 294.3 万美元（折合 2,943 千美元）。\n\n来源：MiniMax Group Inc.《截至2026年6月30日",
+  "class": "ok"
+ },
+ {
+  "trace": "dsh_trace_1797485016211.jsonl",
+  "name": "Q_SHAO",
+  "prompt": "\"喝大水 练薄肌 睡大觉\" 这个网络观点最早提出者的学历",
+  "pass": false,
+  "missing": [
+   "邵艾伦/Alan",
+   "伊利诺伊/UIUC",
+   "本科/学士/undergrad/bachelor/留美"
+  ],
+  "answer": "[final] 根据本轮检索结果(节选):\n1. 喝（汉语文字）_百度百科\n摘要: 喝（拼音：hē、hè、yè）为汉语一级通用规范汉字（常用字） [6]，此字最早形体为《说文解字》小篆。 据《说文》，喝义为“\n2. 喝hē、hè、yè - 漢典\n摘要: 《後漢書·卷四五·張酺傳》： 「被矢貫咽，音聲",
+  "class": "ok"
+ }
+]
