@@ -294,7 +294,7 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
         pkg = cands[0]
         base_jobs.append(("rewrite", _search_bing_html, f"{pkg} python library docs"))
 
-    # 检索增强: 网络梗/理论/流行语类查询, 引擎分词会拆散新词(如'薄肌'→'薄'),
+    # 检索增强: 网络梗/理论/流行语类查询, 引擎分词会拆散新词,
     # 自动生成 "X理论" 引号精确匹配变体(取引号内短语或中文词组的子串)
     _SLANG_STOP = ("提出", "出处", "学历", "最早", "这个", "网络", "什么",
                    "意思", "谁说", "背景", "观点", "口号", "毕业", "大学",

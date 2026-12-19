@@ -200,69 +200,12 @@ def collect_local_traces(run_id, since_ts):
 
 # ---------------------------------------------------------------- 本地评分器
 # 依据历轮平台官方评判与公开权威来源核实的地面真值(仅用于训练诊断, 不写进 Agent)
-KNOWN_QUESTIONS = [
-    {"sig": "世界遗产", "name": "Q_UNESCO",
-     "expect": [["2024"], ["1714"], ["考工记"]],
-     "desc": "UNESCO: 年份2024/编号1714/古籍考工记"},
-    {"sig": "10^27", "name": "Q_SI",
-     "expect": [["ronna"], ["quecto"], ["R"], ["q"]],
-     "desc": "SI: ronna R / quecto q"},
-    {"sig": "赵泠", "name": "Q_ZHIHU",
-     "expect": [["21477", "21,477"]],
-     "desc": "赵泠知乎回答数 21477"},
-    {"sig": "minimax", "name": "Q_MINIMAX",
-     "expect": [["5,733", "5733", "573", "5.73"]],
-     "desc": "MiniMax 2026中期上市开支 5,733千美元(573.3万)"},
-    {"sig": "喝大水", "name": "Q_SHAO",
-     "expect": [["邵艾伦", "Alan"], ["本科", "学士"]],
-     "desc": "邵艾伦 学士/本科 (平台官方标准答案: 学士，本科)"},
-    # ---------------- websearch-bench@v2 (15题, 官方标准答案见 2026-12-17 平台截图) ----------------
-    {"sig": "本科生通知", "name": "V2_SCUT",
-     "expect": [["16"]],
-     "desc": "华南理工计算机学院 2024-08-01~09-30 本科生通知 16 条"},
-    {"sig": "海面目标检测", "name": "V2_CHANGAN",
-     "expect": [["丁健刚"], ["王振"]],
-     "desc": "长安大学 ESWA 两篇论文一作: 丁健刚、王振"},
-    {"sig": "方旭明", "name": "V2_NJUPT",
-     "expect": [["5月24", "5-24", "05-24", "5.24"], ["6月30", "6-30", "06-30", "6.30"]],
-     "desc": "南邮 2017 报告实际日期: 方旭明 5月24日 / 盛胜利 6月30日"},
-    {"sig": "broad filter", "name": "V2_ANTHROPIC",
-     "expect": [["3%"]],
-     "desc": "Anthropic 博客 broad filter 移除 3% token"},
-    {"sig": "Dove", "name": "V2_DOVE",
-     "expect": [["2009-09-05", "2009年9月5日", "2009/09/05"], ["2.X1"]],
-     "desc": "Dove's Guide: 更新 2009-09-05, Layout 2.X1, 1号与3号钟共用1号钟架"},
-    {"sig": "法途萤光", "name": "V2_ZHIHU_A",
-     "expect": [["法律法规", "法律法规"]],
-     "desc": "知乎 法途萤光 最高赞回答领域: 法律法规"},
-    {"sig": "BILE", "name": "V2_WEIBO_A",
-     "expect": [["来偷浮生的半日闲"]],
-     "desc": "微博 BILE比乐宠食 2026-09 互动榜第一: 来偷浮生的半日闲"},
-    {"sig": "密子君", "name": "V2_DOUYIN_A",
-     "expect": [["29"], ["成都"]],
-     "desc": "抖音 密子君: 29岁, 四川省成都市"},
-    {"sig": "NGCTaiwan", "name": "V2_YT_A",
-     "expect": [["军事训练", "軍事訓練"]],
-     "desc": "YouTube @NGCTaiwan 最高播放视频: 军事训练"},
-    {"sig": "Illustrated Transformer", "name": "V2_ALAMMAR",
-     "expect": [["112"], ["96"], ["14"], ["0.88"], ["0.12"]],
-     "desc": "Illustrated Transformer: (112,96) (14,12) (0.88,0.12)"},
-    {"sig": "王武帝", "name": "V2_ZHIHU_B",
-     "expect": [["零售"]],
-     "desc": "知乎 王武帝 最高赞回答领域: 零售业管理"},
-    {"sig": "王者世界包打听", "name": "V2_WEIBO_B",
-     "expect": [["来自宇宙的锦鲤"]],
-     "desc": "微博 王者世界包打听 2026-11 互动榜第一: 来自宇宙的锦鲤"},
-    {"sig": "ourisland", "name": "V2_YT_B",
-     "expect": [["可持续渔业", "可持續漁業", "渔业", "漁業"]],
-     "desc": "YouTube @ourislandTAIWAN 最高播放视频: 可持续渔业"},
-    {"sig": "马王堆", "name": "V2_DOUYIN_B",
-     "expect": [["23"], ["长沙"]],
-     "desc": "抖音 马王堆堆花: 23岁, 长沙"},
-    {"sig": "AdamW", "name": "V2_FASTAI",
-     "expect": [["2, 6", "2，6", "2、6", "2 和 6", "2和6", "2 and 6"]],
-     "desc": "fast.ai AdamW 折线图 L2>wd 的 epoch: 2, 6"},
-]
+# 标准答案对照表属于训练侧私有数据, 不入公开仓库
+ANSWERS_FILE = Path(__file__).resolve().parent / "answers_local.json"
+try:
+    KNOWN_QUESTIONS = json.loads(ANSWERS_FILE.read_text(encoding="utf-8"))
+except Exception:
+    KNOWN_QUESTIONS = []
 
 
 def _match_question(prompt):
