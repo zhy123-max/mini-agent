@@ -26,7 +26,9 @@ DEFAULTS = {
     "max_history": 20,            # 保留的最大对话轮数(防爆上下文)
 
     # 搜索/抓取相关
-    "search_backends": ["bing_html", "so360"],  # 融合的后端列表 (ddgs/ddg_html 国内不可达, 保留在 _BACKENDS 供有外网的环境启用)
+    "search_backends": ["tavily", "bing_html", "so360"],  # 融合的后端列表 (ddgs/ddg_html 国内不可达, 保留在 _BACKENDS 供有外网的环境启用)
+    "tavily_api_key": "",         # Tavily 搜索 API Key(也可用环境变量 TAVILY_API_KEY), 为空时自动跳过该后端
+    "tavily_search_depth": "basic",  # Tavily 检索深度: basic(快) / advanced(深, 更慢)
     "search_top_k": 6,            # 每个后端取前 k 条
     "fetch_max_chars": 26000,     # web_fetch 返回的最大字符数(长文博客需要靠后段落)
     "fetch_timeout": 15,          # HTTP 超时(秒)
@@ -52,6 +54,7 @@ _env_map = {
     "LLM_BASE_URL": "llm_base_url",
     "LLM_API_KEY": "llm_api_key",
     "LLM_MODEL": "llm_model",
+    "TAVILY_API_KEY": "tavily_api_key",
 }
 for env_key, cfg_key in _env_map.items():
     val = os.environ.get(env_key)

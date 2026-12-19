@@ -20,7 +20,7 @@
 
 | 模块 | 说明 | 亮点 |
 |---|---|---|
-| `web_search` | **多搜索后端融合** | 同时调用 DuckDuckGo(库)、DuckDuckGo HTML 版(纯爬虫)、Bing(纯爬虫) 三个后端，并发查询 → URL 归一化去重 → 轮流交错合并 → 关键词重叠度重排 |
+| `web_search` | **多搜索后端融合** | 同时调用 Tavily(可选 API)、Bing HTML 版(纯爬虫)、360 搜索(纯爬虫) 等后端，并发查询 → URL 归一化去重 → 轮流交错合并 → 关键词重叠度重排 |
 | `web_fetch` | 网页抓取 | 编码自动识别、正文降噪(去 script/nav/footer)、HTML → Markdown 结构化输出，类似 Jina Reader 的极简实现 |
 | `crawl_site` | 站点爬虫 | BFS 广度优先、同域限制、深度/页数双限制、遵守 robots.txt |
 | Agent 循环 | function calling | 手写 OpenAI 兼容工具调用循环，不依赖 openai SDK，全程可见工具调用 trace |
@@ -88,6 +88,15 @@ export LLM_MODEL="deepseek-chat"
 ```
 
 > 没有配置 Key 时程序会自动降级：聊天模式关闭，但 `/search` `/fetch` `/crawl` 直连命令照常可用。
+
+### 可选：Tavily 搜索 API（提升搜索质量）
+
+多后端融合里内置了 Tavily 官方搜索 API 作为可选后端（未配置时自动跳过，其余后端照常工作）：
+
+```bash
+export TAVILY_API_KEY="tvly-xxxx"     # 方式一: 环境变量
+```
+或在 `config.json` 里加 `"tavily_api_key": "tvly-xxxx"`（已在 .gitignore 中，不会提交）。
 
 ## 🏗️ 项目结构
 

@@ -213,7 +213,58 @@ def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
     return out
 
 
+def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
+    """后端: Tavily 官方搜索 API (POST https://api.tavily.com/search)
+    需要 config.tavily_api_key 或环境变量 TAVILY_API_KEY, 未配置时静默跳过"""
+    key = (config.get("tavily_api_key") or "").strip()
+    if not key:
+        return []
+    s = sess or _get_session(False)
+    payload = {
+        "query": query,
+        "max_results": max(int(top_k), 5),
+        "search_depth": config.get("tavily_search_depth") or "basic",
+        "include_answer": False,
+        "include_raw_content": False,
+    }
+    try:
+        timeout = max(int(config.get("fetch_timeout")), 15)
+        r = s.post("https://api.tavily.com/search", json=payload,
+                   headers={"Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json"},
+                   timeout=timeout)
+        if r.status_code != 200 and s is _get_session(False):
+            # 直连不可达时用继承环境代理的会话再试一次
+            p = _get_session(True)
+            if p is not s:
+                r = p.post("https://api.tavily.com/search", json=payload,
+                           headers={"Authorization": f"Bearer {key}",
+                                    "Content-Type": "application/json"},
+                           timeout=timeout)
+        if r.status_code != 200:
+            return []
+        data = r.json()
+    except Exception:
+        return []
+    out = []
+    for it in data.get("results") or []:
+        url = (it.get("url") or "").strip()
+        if not url.startswith("http"):
+            continue
+        out.append({
+            "title": (it.get("title") or "").strip(),
+            "url": url,
+            "snippet": _clean_snippet(it.get("content") or "")[:400],
+            "score": it.get("score"),
+            "backend": "tavily",
+        })
+        if len(out) >= top_k:
+            break
+    return out
+
+
 _BACKENDS = {
+    "tavily": _search_tavily,
     "ddgs": _search_ddgs,
     "ddg_html": _search_ddg_html,
     "bing_html": _search_bing_html,
@@ -327,6 +378,9 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
     for tag, fn, q in base_jobs:
         if tag == "ddgs":
             jobs.append((tag, fn, q, None))
+        elif tag == "tavily":
+            # 付费 API 只跑直连一次(不重复请求烧额度); 直连不可达时 _search_tavily 自行降级
+            jobs.append((tag, fn, q, _get_session(False)))
         else:
             jobs.append((f"{tag}@direct", fn, q, _get_session(False)))
             jobs.append((f"{tag}@proxy", fn, q, _get_session(True)))
