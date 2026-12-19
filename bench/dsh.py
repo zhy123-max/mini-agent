@@ -154,6 +154,38 @@ def user_content(prompt: str):
     return parts
 
 
+def _deepseek_fallback(messages: list, tools: list | None, trace: Trace):
+    """平台网关全部尝试失败时的备用模型: 用 config 里的 DeepSeek 配置兜底"""
+    try:
+        import config as _cfg
+        key = (_cfg.get("llm_api_key") or "").strip()
+        if not key:
+            return None
+        base = (_cfg.get("llm_base_url") or "https://api.deepseek.com/v1").rstrip("/")
+        url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        payload = {"model": _cfg.get("llm_model") or "deepseek-chat",
+                   "messages": messages, "temperature": 0.2,
+                   "max_tokens": 1200, "stream": False}
+        if tools:
+            payload["tools"] = tools
+        import requests
+        s = requests.Session()
+        s.trust_env = False
+        r = s.post(url, json=payload,
+                   headers={"Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json"},
+                   timeout=(10, 45))
+        if r.status_code != 200:
+            trace.assistant(f"[deepseek_fallback] HTTP {r.status_code}: {r.text[:200]}")
+            return None
+        choice = r.json()["choices"][0]
+        trace.assistant("[deepseek_fallback] ok")
+        return choice
+    except Exception as e:
+        trace.assistant(f"[deepseek_fallback] {type(e).__name__}: {e}")
+        return None
+
+
 def model_call(baseurl: str, key: str, messages: list, tools: list | None,
                trace: Trace):
     """调用平台模型网关; 走代理+CA, 失败时降级重试"""
@@ -189,6 +221,10 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
             trace.assistant(f"[model_attempt{i}] {last_err}")
+    # 平台网关全部失败: 用备用 DeepSeek 模型兜底(已配置 key 时)
+    fb = _deepseek_fallback(messages, tools, trace)
+    if fb is not None:
+        return fb
     raise RuntimeError(f"平台模型调用失败: {last_err}")
 
 
