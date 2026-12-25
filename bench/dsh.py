@@ -38,16 +38,29 @@ MODEL_TIMEOUT = 180
 
 
 def _load_profile():
-    """读取 auto_train 维护的训练档位 (max_rounds/soft_deadline)"""
+    """读取 auto_train 维护的训练档位 (max_rounds/soft_deadline)
+    打包版查找顺序: exe 同目录 -> __file__ 所在目录 -> 当前目录"""
     global MAX_ROUNDS, SOFT_DEADLINE
+    cands = []
     try:
-        p = Path(__file__).resolve().parent / "train_profile.json"
-        prof = json.loads(p.read_text(encoding="utf-8"))
-        MAX_ROUNDS = max(3, min(14, int(prof.get("max_rounds", MAX_ROUNDS))))
-        SOFT_DEADLINE = max(90, min(160, int(prof.get("soft_deadline",
-                                                      SOFT_DEADLINE))))
+        if getattr(sys, "frozen", False):
+            cands.append(Path(sys.executable).resolve().parent / "train_profile.json")
     except Exception:
         pass
+    cands.append(Path(__file__).resolve().parent / "train_profile.json")
+    cands.append(Path.cwd() / "train_profile.json")
+    for p in cands:
+        try:
+            prof = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        try:
+            MAX_ROUNDS = max(3, min(14, int(prof.get("max_rounds", MAX_ROUNDS))))
+            SOFT_DEADLINE = max(90, min(160, int(prof.get(
+                "soft_deadline", SOFT_DEADLINE))))
+        except Exception:
+            pass
+        break
 
 BENCH_SYSTEM = (
     "你是参赛 Agent dsh, 以联网搜索/爬虫能力为核心。可用工具:\n"
