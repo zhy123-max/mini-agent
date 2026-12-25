@@ -179,8 +179,8 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
                 if r2 is not None:
                     resp = r2
                     break
-                # 桌面+移动 UA 都被 403 说明整站拦截, 直接熔断不再试该域名
-                _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 2
+                # 单个 URL 403 不代表整站不可抓(可能只是该页), 计一次; 多次失败才熔断
+                _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 1
             return f"抓取失败: {e}"
         except requests.RequestException as e:
             # 桌面 UA 超时/连接被断(如微博): 也试一次移动 UA(部分站点只对移动端放行)
