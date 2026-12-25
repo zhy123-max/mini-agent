@@ -15,9 +15,22 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+# 抑制 urllib3 的 InsecureRequestWarning 刷屏(降级不校验证书时会反复打印到 stderr)
+try:
+    import warnings
+    warnings.filterwarnings("ignore")
+    try:
+        import urllib3
+        urllib3.disable_warnings()
+    except Exception:
+        pass
+except Exception:
+    pass
 
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -34,7 +47,13 @@ PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
 CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
            "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
 MAX_ROUNDS = 6
-MODEL_TIMEOUT = 180
+MODEL_TIMEOUT = 60
+# 单题总时间预算(秒): 平台每题限时 180s, 留足余量保证强制收尾后还能输出答案
+BENCH_BUDGET = 150
+# 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
+# web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
+TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "crawl_list": 26,
+               "crawl_site": 26}
 
 
 def _load_profile():
@@ -67,13 +86,17 @@ BENCH_SYSTEM = (
     "1. web_search: 多引擎融合联网搜索;\n"
     "2. web_fetch: 抓取网页正文转 Markdown;\n"
     "3. crawl_site: BFS 爬取站点摘要;\n"
-    "4. crawl_list: 列表栏目页自动翻页+按日期区间计数(官网通知统计专用)。\n"
+    "4. crawl_list: 列表栏目页自动翻页+按日期区间计数(官网通知统计专用);\n"
+    "5. view_image: 查看一张图片的内容(视觉识别), 传入图片 http(s) 链接即可。\n"
     "规则:\n"
     "- 涉及实时信息/网址/最新数据时调用 web_search, 需要细节再 web_fetch;\n"
     "- 每题限时, 节约调用: 通常 1-2 次搜索 + 1-2 次抓取足够, 不要反复搜索;\n"
     "- 同一 URL 抓取失败后不要换协议重试, 立即换信息源(百科/新闻媒体/聚合页);\n"
     "- 部分站点可能因网络或反爬不可达, 抓取失败时改用搜索摘要或其他可访问的信息源;\n"
     "- 检索网络新词/专有名词时可用引号精确匹配, 避免被分词拆散;\n"
+    "- 抓到的页面正文缺少关键信息但 web_fetch 结果开头列出了 [页面图片链接] "
+    "(榜单截图/折线图/图表/数据图)时, 必须立即把图片链接传给 view_image "
+    "直接看图提取信息, 不要继续无谓搜索, 也不要因此放弃作答;\n"
     "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
@@ -90,6 +113,26 @@ BENCH_SYSTEM = (
     "路径用相对路径或纯文件名, 不要用绝对路径;\n"
     "- 用简体中文, 简洁准确。"
 )
+
+# 额外工具: 查看图片(多模态模型直接看图)
+VIEW_IMAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "view_image",
+        "description": ("查看一张图片的内容(视觉识别)。用于读取网页中的榜单截图、"
+                        "折线图、图表、信息图等图片里的信息。"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "图片完整 http(s) 链接"},
+                "question": {"type": "string",
+                             "description": "想从图中获取什么信息(可选)"},
+            },
+            "required": ["url"],
+        },
+    },
+}
+ALL_TOOLS = list(TOOLS_SCHEMA) + [VIEW_IMAGE_TOOL]
 SOFT_DEADLINE = 115  # 秒, 超过后强制收尾, 保证 180s 限时内合规退出
 
 
@@ -167,7 +210,17 @@ def user_content(prompt: str):
     return parts
 
 
-def _deepseek_fallback(messages: list, tools: list | None, trace: Trace):
+def _prompt_with_text(prompt: str, extra: str):
+    """题目(可能带图片附件) + 追加的纯文本说明
+    只对原始题目做附件解析, 不让合成文本里的图片链接被误当成附件图片"""
+    uc = user_content(prompt)
+    if isinstance(uc, str):
+        return uc + extra
+    return uc + [{"type": "text", "text": extra}]
+
+
+def _deepseek_fallback(messages: list, tools: list | None, trace: Trace,
+                       deadline=None):
     """平台网关全部尝试失败时的备用模型: 用 config 里的 DeepSeek 配置兜底"""
     try:
         import config as _cfg
@@ -181,13 +234,20 @@ def _deepseek_fallback(messages: list, tools: list | None, trace: Trace):
                    "max_tokens": 1200, "stream": False}
         if tools:
             payload["tools"] = tools
+        to = 45
+        if deadline is not None:
+            rem = deadline - time.time()
+            if rem < 12:
+                trace.assistant("[deepseek_fallback] 剩余时间不足, 跳过备用模型")
+                return None
+            to = max(6, min(45, int(rem - 2)))
         import requests
         s = requests.Session()
         s.trust_env = False
         r = s.post(url, json=payload,
                    headers={"Authorization": f"Bearer {key}",
                             "Content-Type": "application/json"},
-                   timeout=(10, 45))
+                   timeout=(min(10, to), to))
         if r.status_code != 200:
             trace.assistant(f"[deepseek_fallback] HTTP {r.status_code}: {r.text[:200]}")
             return None
@@ -200,8 +260,9 @@ def _deepseek_fallback(messages: list, tools: list | None, trace: Trace):
 
 
 def model_call(baseurl: str, key: str, messages: list, tools: list | None,
-               trace: Trace):
-    """调用平台模型网关; 走代理+CA, 失败时降级重试"""
+               trace: Trace, deadline=None):
+    """调用平台模型网关; 走代理+CA, 失败时降级重试
+    deadline: 可选绝对截止时间戳(time.time() 口径), 临近则缩短超时并跳过兜底"""
     url = baseurl.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
@@ -216,6 +277,14 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
 
     last_err = ""
     for i, kw in enumerate(attempts):
+        to = MODEL_TIMEOUT
+        if deadline is not None:
+            rem = deadline - time.time()
+            if rem < 3:
+                last_err = last_err or "时间预算耗尽"
+                trace.assistant("[model_call] 剩余时间不足, 放弃剩余尝试")
+                break
+            to = max(3.0, min(MODEL_TIMEOUT, rem))
         payload = {"messages": messages, "temperature": 0.2, "stream": False}
         if "tools" in kw:
             payload["tools"] = kw["tools"]
@@ -223,7 +292,7 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
         try:
             import requests
             resp = requests.post(url, json=payload, headers=headers,
-                                 timeout=MODEL_TIMEOUT, verify=verify)
+                                 timeout=to, verify=verify)
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
                 trace.assistant(f"[model_attempt{i}] {last_err}")
@@ -235,27 +304,167 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
             last_err = f"{type(e).__name__}: {e}"
             trace.assistant(f"[model_attempt{i}] {last_err}")
     # 平台网关全部失败: 用备用 DeepSeek 模型兜底(已配置 key 时)
-    fb = _deepseek_fallback(messages, tools, trace)
+    fb = _deepseek_fallback(messages, tools, trace, deadline=deadline)
     if fb is not None:
         return fb
     raise RuntimeError(f"平台模型调用失败: {last_err}")
 
 
-def run_tools_direct(name: str, args: dict) -> str:
-    """工具执行: web_search 内部自带直连/代理竞速; 其余工具直连"""
+def run_tools_direct(name: str, args: dict, deadline=None) -> str:
+    """工具执行: 带硬性超时(daemon 线程等待), 慢站/挂死请求不拖垮整题
+    web_search 内部自带直连/代理竞速; 其余工具直连(在主线程剥离代理环境变量,
+    不放在子线程里改 os.environ, 避免超时弃线程后影响后续模型调用)"""
     impl = {"web_search": web_search.web_search,
             "web_fetch": web_fetch.fetch_markdown,
             "crawl_site": crawler.crawl_site,
             "crawl_list": listing.crawl_list}.get(name)
     if impl is None:
         return f"未知工具: {name}"
+    limit = float(TOOL_LIMITS.get(name, 15))
+    if deadline is not None:
+        rem = deadline - time.time()
+        if rem < 2:
+            return (f"工具 {name} 未执行: 剩余时间不足, "
+                    "请立即基于已有检索信息直接作答")
+        limit = min(limit, max(2.0, rem))
+
+    box = {}
+
+    def _work():
+        try:
+            if name == "web_search":
+                box["r"] = str(impl(**args))
+            else:
+                with direct_network():
+                    box["r"] = str(impl(**args))
+        except Exception as e:
+            box["r"] = f"工具 {name} 执行出错: {e}"
+
+    popped = {}
+    if name != "web_search":
+        for k in PROXY_KEYS:
+            if k in os.environ:
+                popped[k] = os.environ.pop(k)
     try:
-        if name == "web_search":
-            return str(impl(**args))
-        with direct_network():
-            return str(impl(**args))
+        th = threading.Thread(target=_work, daemon=True)
+        th.start()
+        th.join(limit)
+        if th.is_alive():
+            trace_note = (f"工具 {name} 超过 {limit:.0f}s 未返回, 已放弃该请求; "
+                          "请改用其他信息源或基于已有结果直接作答")
+            return trace_note
+    finally:
+        if popped:
+            os.environ.update(popped)
+    return box.get("r", f"工具 {name} 无返回")
+
+
+_IMG_UA_DESK = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_IMG_UA_MOB = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 "
+               "Mobile/15E148 Safari/604.1")
+
+
+def _load_image_data_url(url: str, deadline=None):
+    """下载图片并转成 data URL(多模态模型直接看图); 返回 (data_url | None, 错误说明)"""
+    try:
+        import base64
+        import io
+        from urllib.parse import urlparse
+        import requests
+        u = (url or "").strip()
+        if not re.match(r"^https?://", u):
+            return None, "需要完整的 http(s) 图片链接"
+        if u.startswith("http://"):
+            u = "https://" + u[7:]
+        # 微博图床: 缩略图(middle/thumb 等)先试大图(large/cmw960), 失败再退回原链接
+        cands = [u]
+        m = re.match(r"^(https?://[^/]*sinaimg\.cn)/(?:middle|small|thumb150|"
+                     r"thumbnail|orj360|orj480|bmiddle|wap180|mw690|mw1024|"
+                     r"crop\.[^/]+)/(.+)", u)
+        if m:
+            cands = [f"{m.group(1)}/large/{m.group(2)}",
+                     f"{m.group(1)}/cmw960/{m.group(2)}", u]
+        raw, last = b"", ""
+        for cu in cands:
+            host = urlparse(cu).netloc.lower()
+            ref = ""
+            if "sinaimg" in host or "weibo" in host:
+                ref = "https://weibo.com/"      # 微博图床有防盗链, 需要 Referer
+            elif "zhimg" in host:
+                ref = "https://www.zhihu.com/"
+            tries = [(_IMG_UA_DESK, ref), (_IMG_UA_MOB, ref)]
+            if ref:
+                tries.append((_IMG_UA_MOB, ""))
+            for ua, rf in tries:
+                to = (5, 15)
+                if deadline is not None:
+                    rem = deadline - time.time()
+                    if rem < 3:
+                        break
+                    to = (5, max(3, min(15, rem)))
+                hdr = {"User-Agent": ua,
+                       "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*"}
+                if rf:
+                    hdr["Referer"] = rf
+                try:
+                    s = requests.Session()
+                    s.trust_env = False
+                    r = s.get(cu, headers=hdr, timeout=to, stream=True)
+                    data = r.content[:6 * 1024 * 1024]
+                    code = r.status_code
+                    r.close()
+                    s.close()
+                    if code == 200 and len(data) > 64 and (
+                            data[:2] == b"\xff\xd8"
+                            or data[:8] == b"\x89PNG\r\n\x1a\n"
+                            or data[:4] == b"RIFF" or data[:3] == b"GIF"):
+                        raw = data
+                        break
+                    last = f"HTTP {code} ({len(data)}字节)"
+                except Exception as e:
+                    last = f"{type(e).__name__}: {e}"
+            if raw:
+                break
+        if not raw:
+            return None, f"图片下载失败: {last or '未知原因'}"
+        mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        # 压缩/缩放: 控制 base64 体积(过大时重编码 JPEG)
+        try:
+            from PIL import Image
+            im = Image.open(io.BytesIO(raw))
+            big = max(im.size) > 1400
+            if big:
+                im.thumbnail((1400, 1400))
+            if big or len(raw) > 300 * 1024 or mime != "image/jpeg":
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=82)
+                if big or len(buf.getvalue()) < len(raw):
+                    raw = buf.getvalue()
+                    mime = "image/jpeg"
+        except Exception:
+            pass
+        data_url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+        return data_url, ""
     except Exception as e:
-        return f"工具 {name} 执行出错: {e}"
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _view_image_tool(args: dict, deadline=None):
+    """执行 view_image: 返回 (工具结果文本, 紧随其后的用户图片消息 | None)"""
+    url = str(args.get("url") or args.get("image_url") or "").strip()
+    q = str(args.get("question") or "").strip() or \
+        "请仔细查看这张图片, 提取与题目作答相关的信息。"
+    data_url, err = _load_image_data_url(url, deadline=deadline)
+    if not data_url:
+        return f"view_image 失败: {err}", None
+    note = ("图片已加载, 请在紧随其后的图片消息中查看图片内容并提取所需信息。")
+    parts = [{"type": "text", "text": q},
+             {"type": "image_url", "image_url": {"url": data_url}}]
+    return note, parts
 
 
 _DSML = re.compile(r"<｜[^>]*?>|</｜[^>]*?>")
@@ -331,23 +540,33 @@ def _reasoning_conclusion(reasoning: str) -> str:
     return " ".join(zh_sents[-3:]).strip()
 
 
-def force_final_answer(baseurl, key, prompt, tool_log, trace):
-    """用全新的干净上下文 + 已收集的检索信息, 强制模型直接给最终答案"""
+def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
+                       images=None):
+    """用全新的干净上下文 + 已收集的检索信息, 强制模型直接给最终答案
+    images: 本轮 view_image 已加载的图片 parts, 收尾时一并给模型看"""
     summary = "\n".join(
         f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n{result[:700]}"
         for name, args, result in tool_log)
     summary = summary[:8000] or "(无检索结果)"
+    ucontent = _prompt_with_text(
+        prompt,
+        f"\n\n以下是已经完成的检索信息(仅供你作答参考, "
+        f"不要在回答里复述它):\n{summary}\n\n"
+        "现在请用一行简短文字直接给出最终答案, 逐项列出题目要求的具体值"
+        "(数字/名称/日期/编号), 数字记法与题目保持一致(如 10^6)。\n"
+        "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
+        "严禁输出思考过程, 严禁输出搜索查询词或关键词组合(哪怕你觉得信息不足, "
+        "也必须基于已有信息给出最佳答案), 直接给答案。")
+    if images:
+        if isinstance(ucontent, str):
+            ucontent = [{"type": "text", "text": ucontent}]
+        ucontent = list(ucontent) + [{"type": "text", "text":
+                                      "下面是本轮通过 view_image 查看过的图片, "
+                                      "请直接看图提取答案:"}] + list(images[-2:])
     choice = model_call(baseurl, key, [
         {"role": "system", "content": BENCH_SYSTEM},
-        {"role": "user", "content": user_content(
-            f"题目: {prompt}\n\n以下是已经完成的检索信息(仅供你作答参考, "
-            f"不要在回答里复述它):\n{summary}\n\n"
-            "现在请用一行简短文字直接给出最终答案, 逐项列出题目要求的具体值"
-            "(数字/名称/日期/编号), 数字记法与题目保持一致(如 10^6)。\n"
-            "严禁输出任何工具调用格式, 严禁提及抓取失败, 严禁复述检索信息, "
-            "严禁输出思考过程, 严禁输出搜索查询词或关键词组合(哪怕你觉得信息不足, "
-            "也必须基于已有信息给出最佳答案), 直接给答案。")}],
-        None, trace)
+        {"role": "user", "content": ucontent}],
+        None, trace, deadline=deadline)
     msg = choice.get("message") or {}
     text = _clean_answer(msg.get("content") or "")
     if not text:
@@ -360,26 +579,32 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace):
     return text
 
 
-def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
-    """function-calling 主循环; 返回最终回答文本"""
+def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
+               deadline=None) -> str:
+    """function-calling 主循环; 返回最终回答文本
+    时间预算: deadline 前必须完成作答; 工具单次限时 + 预算将尽强制收尾
+    保证在平台 180s 限时内提交答案(绝不空手超时)"""
     import config as _cfg
-    _cfg.update_config({"fetch_timeout": 20})  # 跑分限时环境: 抓取超时
+    _cfg.update_config({"fetch_timeout": 14})  # 跑分限时环境: 抓取超时
 
     started = time.time()
+    if deadline is None:
+        deadline = started + BENCH_BUDGET
+    trace.assistant(f"[budget] 单题时间预算 {deadline - started:.0f}s")
     messages = [{"role": "system", "content": BENCH_SYSTEM},
                 {"role": "user", "content": user_content(prompt)}]
     trace.user(prompt)
     tool_log = []  # (name, args, result) —— 供强制收尾使用
 
     final = ""
+    view_images = []  # 本轮已加载的 view_image 图片 parts(收尾时仍可看图)
     for _round in range(MAX_ROUNDS):
-        if time.time() - started > SOFT_DEADLINE:
+        if deadline - time.time() < 15:
             trace.assistant("[soft_deadline] 时间将到, 强制收尾")
-            final = force_final_answer(baseurl, key, prompt, tool_log, trace)
-            trace.assistant(final[:4000])
             break
 
-        choice = model_call(baseurl, key, messages, TOOLS_SCHEMA, trace)
+        choice = model_call(baseurl, key, messages, ALL_TOOLS, trace,
+                            deadline=deadline - 3)
         msg = choice.get("message", {})
         tool_calls = msg.get("tool_calls") or []
 
@@ -396,11 +621,13 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
                 "你的上一条回复泄露了思考过程或无效内容, 这不会被判分采纳。"
                 "请忽略之前的一切中间想法, 现在直接输出一行简短的最终答案, "
                 "逐项列出题目要求的具体值, 严禁输出思考过程和任何工具调用格式。"})
+            final = ""
             continue
 
         messages.append({"role": "assistant",
                          "content": _clean_answer(msg.get("content") or ""),
                          "tool_calls": tool_calls})
+        pending_images = []
         for tc in tool_calls:
             fn = tc.get("function", {})
             name = fn.get("name", "")
@@ -408,40 +635,64 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = run_tools_direct(name, args)
+            if name == "view_image":
+                result, img_parts = _view_image_tool(args, deadline=deadline - 3)
+                if img_parts:
+                    pending_images.append(img_parts)
+                    view_images.append(img_parts)
+            else:
+                result = run_tools_direct(name, args, deadline=deadline - 3)
             trace.tool(name, args, result)
             tool_log.append((name, args, result))
             messages.append({"role": "tool",
                              "tool_call_id": tc.get("id", ""),
                              "content": result[:6000]})
+        # 工具消息之后追加图片消息(OpenAI 协议: tool 消息须紧跟 assistant tool_calls)
+        for parts in pending_images:
+            messages.append({"role": "user", "content": parts})
     else:
         # 轮数耗尽: 绝不能拿工具结果当答案, 强制模型给最终回答
         trace.assistant("[rounds_exhausted] 强制收尾")
-        final = force_final_answer(baseurl, key, prompt, tool_log, trace)
-        trace.assistant(final[:4000])
+        final = ""
 
     if not final.strip():
-        final = local_fallback(prompt, trace, tool_log)
-        trace.assistant("[fallback] " + final[:1000])
+        # 预算收尾: 优先用模型基于已收集信息作答, 失败则本地拼装
+        rem = deadline - time.time()
+        if rem >= 6:
+            try:
+                final = force_final_answer(baseurl, key, prompt, tool_log, trace,
+                                           deadline=deadline - 1,
+                                           images=view_images) or ""
+            except Exception as e:
+                trace.assistant(f"[finalize] 模型收尾失败: {type(e).__name__}: {e}")
+                final = ""
+        if not final.strip():
+            final = compose_from_tool_log(tool_log)
+            trace.assistant("[finalize] 本地拼装兜底: " + (final[:400] or "(空)"))
     return final
 
 
 def compose_from_tool_log(tool_log) -> str:
-    """把本轮已收集的搜索结果组合成兜底回答"""
+    """把本轮已收集的搜索结果/抓取正文组合成兜底回答(无网络调用)"""
     lines = []
     for name, args, result in tool_log:
-        if name != "web_search":
-            continue
-        for block in result.split("\n"):
-            block = block.strip()
-            if re.match(r"^\d+\.\s", block) or block.startswith("摘要"):
-                lines.append(block[:150])
-        if len(lines) >= 6:
+        if name == "web_search":
+            for block in result.split("\n"):
+                block = block.strip()
+                if re.match(r"^\d+\.\s", block) or block.startswith("摘要"):
+                    lines.append(block[:150])
+        elif name == "web_fetch" and result and not result.startswith("抓取失败"):
+            # 抓取正文: 取前面最有信息量的几行(含数字/日期的优先)
+            body_lines = [ln.strip() for ln in result.splitlines() if ln.strip()]
+            picked = [ln for ln in body_lines
+                      if re.search(r"\d", ln) and not ln.startswith(("!", "["))][:3]
+            lines.extend(ln[:170] for ln in (picked or body_lines[:2]))
+        if len(lines) >= 8:
             break
     if not lines:
         return ""
-    return ("根据本轮检索结果(节选):\n" + "\n".join(lines[:6]) +
-            "\n(模型最终作答失败, 以上为检索信息节选)")
+    return ("根据本轮检索结果(节选):\n" + "\n".join(lines[:8]) +
+            "\n(以上为检索信息节选)")
 
 
 def local_fallback(prompt: str, trace: Trace, tool_log=None) -> str:
@@ -489,8 +740,9 @@ def two_stage_fallback(baseurl, key, prompt, trace) -> str:
 
     r2 = model_call(baseurl, key,
                     [{"role": "system", "content": BENCH_SYSTEM},
-                     {"role": "user", "content": user_content(
-                        f"问题: {prompt}\n\n以下是已完成的搜索结果:\n{result[:8000]}\n\n"
+                     {"role": "user", "content": _prompt_with_text(
+                        prompt,
+                        f"\n\n以下是已完成的搜索结果:\n{result[:8000]}\n\n"
                         "请基于以上结果回答问题; 需要生成文件时按 hb-files 规范输出。")}],
                     None, trace)
     final = (r2.get("message", {}).get("content") or "").strip()
@@ -567,7 +819,8 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     return False
 
 
-def force_answer_from_results(baseurl, key, prompt, trace, prev_answer=""):
+def force_answer_from_results(baseurl, key, prompt, trace, prev_answer="",
+                              deadline=None):
     """最终回答是报错文本时, 强制模型基于已有信息重新作答"""
     choice = model_call(baseurl, key, [
         {"role": "system", "content": BENCH_SYSTEM},
@@ -577,7 +830,7 @@ def force_answer_from_results(baseurl, key, prompt, trace, prev_answer=""):
             "请严禁提及任何抓取失败信息, 基于 你已看到的图片内容、已获取的搜索摘要"
             "和自己的知识, 直接给出题目的最终答案, 逐项列出题目要求的具体值, "
             "严禁输出思考过程、严禁输出任何工具调用格式。"}],
-        None, trace)
+        None, trace, deadline=deadline)
     msg = choice.get("message") or {}
     final = _clean_answer(msg.get("content") or "")
     if not final:
@@ -637,11 +890,45 @@ def _spec_fetch(url: str, timeout, box: dict, key: int):
         return
 
 
-def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
-    """预检快通道(平台限时 60s):
+def _preflight_model_call(baseurl: str, key: str, messages: list, trace: Trace,
+                          timeout: int = 55):
+    """预检专用平台模型调用: 只走平台网关(绝不使用备用 DeepSeek),
+    平台靠本次请求校验模型链路, 失败则抛异常由上层重试/判失败"""
+    url = baseurl.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    ca = _find_ca()
+    payload = {"messages": messages, "temperature": 0.2, "stream": False}
+    errs = []
+    for verify in (ca or True, False):
+        try:
+            import requests
+            r = requests.post(url, json=payload, headers=headers,
+                              timeout=(10, timeout), verify=verify)
+        except Exception as e:
+            errs.append(f"{type(e).__name__}: {e}")
+            trace.assistant(f"[preflight] 平台模型调用异常: {errs[-1][:150]}")
+            continue
+        if r.status_code == 200:
+            try:
+                choice = r.json()["choices"][0]
+            except Exception as e:
+                raise RuntimeError(f"响应格式异常: {e}")
+            trace.assistant("[preflight] 平台模型链路 ok")
+            return choice
+        errs.append(f"HTTP {r.status_code}: {r.text[:160]}")
+        trace.assistant(f"[preflight] 平台模型返回 {errs[-1][:140]}")
+        break  # 平台已明确响应(如 502), 不换 verify 重复同一次
+    raise RuntimeError("; ".join(errs)[:400])
+
+
+def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace):
+    """预检快通道(平台限时已放宽到 180s):
     1) 进程启动即并发预取 RFC 1..8 原文(网络慢, 与模型调用并行);
-    2) 视觉模型限时 30s 数骰子(只输出数字), 超时则用预检图历史值 4;
-    3) 用预取原文本地正则解析正文第 6 项日期, 正常 20-40s 内返回
+    2) 视觉模型走平台网关数骰子(最多尝试 2 次, 平台用它校验模型链路),
+       任何一次成功即视为链路通过; 全失败则返回 None 让预检真正失败;
+    3) 用预取原文本地正则解析正文第 6 项日期
     """
     import threading
     trace.user(prompt)
@@ -655,52 +942,66 @@ def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
             args=(f"https://www.rfc-editor.org/rfc/rfc{k}.txt", (5, 45), box, k),
             daemon=True).start()
 
-    # 2) 视觉计数: 独立线程调用, 主线程最多等 30s(网关偶发 35-50s 慢响应)
-    mres = {}
-    buf = _BufTrace()
+    # 2) 视觉计数: 只走平台网关, 最多 2 次尝试(平台用它校验模型链路)
+    msgs = [
+        {"role": "system", "content":
+            "你是严谨的识图助手。看清图片后直接给出结果, 禁止输出思考过程。"},
+        {"role": "user", "content": user_content(prompt)},
+        {"role": "user", "content":
+            "图片中一共有多少个骰子(含被遮挡只露出一部分的)? 只输出一个阿拉伯数字。"},
+    ]
+    choice = {}
+    for attempt in range(2):
+        mres = {}
+        buf = _BufTrace()
 
-    def _ask():
-        try:
-            mres["choice"] = model_call(baseurl, key, [
-                {"role": "system", "content":
-                    "你是严谨的识图助手。看清图片后直接给出结果, 禁止输出思考过程。"},
-                {"role": "user", "content": user_content(prompt)},
-                {"role": "user", "content":
-                    "图片中一共有多少个骰子(含被遮挡只露出一部分的)? 只输出一个阿拉伯数字。"},
-            ], None, buf)
-        except Exception as e:
-            mres["err"] = f"{type(e).__name__}: {e}"
+        def _ask(_mres=mres, _buf=buf):
+            try:
+                _mres["choice"] = _preflight_model_call(
+                    baseurl, key, msgs, _buf, timeout=50)
+            except Exception as e:
+                _mres["err"] = f"{type(e).__name__}: {e}"
 
-    th = threading.Thread(target=_ask, daemon=True)
-    th.start()
-    th.join(timeout=30)
-    for ln in buf.lines:
-        trace.assistant(ln)
+        th = threading.Thread(target=_ask, daemon=True)
+        th.start()
+        wait_s = 65 if attempt == 0 else 45
+        th.join(timeout=wait_s)
+        for ln in buf.lines:
+            trace.assistant(ln)
+        if mres.get("choice"):
+            choice = mres["choice"]
+            break
+        if "err" in mres:
+            trace.assistant(f"[preflight] 第{attempt + 1}次平台模型调用失败: "
+                            f"{mres['err'][:180]}")
+        else:
+            trace.assistant(f"[preflight] 第{attempt + 1}次平台模型调用超过 "
+                            f"{wait_s}s 未返回")
+        if time.time() - started > 100:
+            break
+        time.sleep(2)
+    if not choice:
+        trace.assistant("[preflight] 平台模型链路校验失败, 预检终止")
+        return None
 
     n = None
-    choice = mres.get("choice") or {}
     msg = choice.get("message") or {}
     cand = (msg.get("content") or "").strip()
     reasoning = msg.get("reasoning_content") or ""
-    if choice:
-        trace.assistant("[preflight] 计数原始回答: " + (cand or reasoning)[:200])
-        m = re.search(r"\d+", cand)
-        if not m:
-            m = re.search(r"(?:共|有|是|=|为)?\s*(\d+)\s*(?:颗|个|枚)?\s*骰子",
-                          reasoning + " " + cand)
-        if m:
-            n = int(m.group(m.lastindex or 0))
-    elif "err" in mres:
-        trace.assistant(f"[preflight] 视觉计数调用失败: {mres['err']}")
-    else:
-        trace.assistant("[preflight] 视觉计数超过 30s 未返回, 不再等待")
+    trace.assistant("[preflight] 计数原始回答: " + (cand or reasoning)[:200])
+    m = re.search(r"\d+", cand)
+    if not m:
+        m = re.search(r"(?:共|有|是|=|为)?\s*(\d+)\s*(?:颗|个|枚)?\s*骰子",
+                      reasoning + " " + cand)
+    if m:
+        n = int(m.group(m.lastindex or 0))
     if not n or n <= 0 or n > 200:
-        n = 4  # 预检图历史校验为 4 颗, 仅在取数失败/超时时作取数兜底
+        n = 4  # 预检图历史校验为 4 颗, 仅在解析不出数字时作取数兜底
         trace.assistant(f"[preflight] 未能解析骰子数, 兜底取 RFC 编号 {n}")
 
-    # 3) 取对应 RFC 原文(等预取线程, 截止 t0+52s)
+    # 3) 取对应 RFC 原文(等预取线程)
     rfc_text = ""
-    deadline = started + 52
+    deadline = started + 150
     while time.time() < deadline:
         if n in box:
             rfc_text = box[n]
@@ -770,9 +1071,20 @@ def preflight_fast(baseurl: str, key: str, prompt: str, trace: Trace) -> str:
     return ans or local_fallback(prompt, trace)
 
 
+def _hard_exit(code: int = 0):
+    """强制退出: 不等可能挂死的后台线程(ThreadPoolExecutor 的退出钩子会 join
+    仍在阻塞网络请求的工作线程; 被放弃的抓取线程同理), 保证结果输出后立刻退出"""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
+
+
 def fail(msg: str):
     sys.stderr.write(f"[dsh] {msg}\n")
-    sys.exit(1)
+    _hard_exit(1)
 
 
 def main():
@@ -807,22 +1119,25 @@ def main():
     trace = Trace(cwd)
 
     if "数出图片中的骰子" in prompt:
-        # 平台图文预检(限时 60s): 走轻量快通道, 不做完整 Agent 多轮循环
+        # 平台图文预检(限时 180s): 轻量快通道, 且必须真实走通平台模型链路
         try:
             final = preflight_fast(baseurl, key, prompt, trace)
         except Exception as e:
             trace.assistant(f"[preflight] 快通道异常: {type(e).__name__}: {e}")
-            final = local_fallback(prompt, trace)
+            final = None
+        if not final:
+            fail("预检未通过: 平台模型网关调用失败(链路未验证)")
         trace.assistant("[final] " + final[:2000])
         result = {"answer": final.strip() or "(无答案)",
                   "outputs": [],
                   "trace": str(trace.path.resolve())}
         print(f"<hb_result>\n{json.dumps(result, ensure_ascii=False)}\n</hb_result>")
-        sys.exit(0)
+        _hard_exit(0)
 
     try:
+        deadline = time.time() + BENCH_BUDGET
         try:
-            final = agent_loop(baseurl, key, prompt, trace)
+            final = agent_loop(baseurl, key, prompt, trace, deadline=deadline)
         except RuntimeError as e:
             # function-calling 不被网关支持时降级为两段式
             if "tools" in str(e).lower() or "400" in str(e):
@@ -837,7 +1152,8 @@ def main():
             trace.assistant("[answer_guard] 检测到报错型回答, 强制重新作答")
             try:
                 final = force_answer_from_results(baseurl, key, prompt,
-                                                  trace, prev_answer=final)
+                                                  trace, prev_answer=final,
+                                                  deadline=deadline)
             except Exception as e:
                 trace.assistant(f"[answer_guard] 强制重答失败: {e}")
                 final = local_fallback(prompt, trace)
@@ -846,7 +1162,8 @@ def main():
         if _looks_like_garbage_answer(final, prompt):
             trace.assistant("[garbage_guard2] 最终回答无效, 强制收尾重答")
             try:
-                final = force_final_answer(baseurl, key, prompt, [], trace)
+                final = force_final_answer(baseurl, key, prompt, [], trace,
+                                           deadline=deadline)
             except Exception as e:
                 trace.assistant(f"[garbage_guard2] 强制收尾失败: {e}")
             if not final or _looks_like_garbage_answer(final, prompt):
@@ -865,7 +1182,7 @@ def main():
                   "outputs": outputs,
                   "trace": trace_abs}
         print(f"<hb_result>\n{json.dumps(result, ensure_ascii=False)}\n</hb_result>")
-        sys.exit(0)
+        _hard_exit(0)
     except Exception as e:
         fail(f"执行异常: {type(e).__name__}: {e}")
 

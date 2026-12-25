@@ -23,3 +23,5 @@ Thumbs.db
 # 训练归档与标准答案对照表(训练侧私有数据, 不入公开仓库)
 bench/training/
 bench/answers_local.json
+bench/questions_local.json
+bench/local_eval_report.json

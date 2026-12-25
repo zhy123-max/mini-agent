@@ -4,8 +4,9 @@
 要点: 编码自动识别 / 反爬 UA / 正文降噪(去 script/style/nav/footer)
       保留标题层级、链接、列表、表格的 Markdown 结构
 """
+import os
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
@@ -15,24 +16,44 @@ import config
 _NOISE_TAGS = ("script", "style", "noscript", "iframe", "svg",
                "nav", "footer", "aside", "form", "button", "header")
 
+# 桌面 UA 被 403 的站点(按域名记住): 同一进程内再抓该站直接用移动 UA,
+# 避免每次都先等一次 403 再重试(对被反爬且响应慢的站点可省一半时间)
+_MOBILE_HOSTS = set()
+
 # 桌面 UA 被 403 时改用的移动 UA (知乎等站点对公开 JSON 接口只放行移动端)
 _MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+
+
+_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+              "ALL_PROXY", "all_proxy")
+
+
+def _conn_timeout(t):
+    """(连接超时, 读取超时): 连接阶段 5s 就放弃, 避免慢/不通的站点耗满整个超时"""
+    if isinstance(t, tuple):
+        return t
+    return (min(5, t), t)
 
 
 def _mobile_retry(url: str, timeout, verify: bool = True):
     """用移动 UA 再试(直连/环境代理各试一次); 返回 Response 或 None
 
     跑分环境里请求可能走平台代理(且证书被替换), 直连反而常被反爬放行, 所以两条路都试。
+    环境里没有代理变量时两路等价, 只试一次省时间。
     """
     hdr = {"User-Agent": _MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
     if "zhihu.com" in url:
         hdr["Referer"] = "https://www.zhihu.com/"
-    for trust_env in (False, True):
+    trusts = [False]
+    if any(os.environ.get(k) for k in _PROXY_ENV):
+        trusts.append(True)
+    for trust_env in trusts:
         s = requests.Session()
         s.trust_env = trust_env
         try:
-            r = s.get(url, headers=hdr, timeout=timeout, verify=verify, stream=True)
+            r = s.get(url, headers=hdr, timeout=_conn_timeout(timeout),
+                      verify=verify, stream=True)
             if r.status_code < 400:
                 return r
             r.close()
@@ -125,10 +146,18 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
 
     fetch_kwargs = {"headers": {"User-Agent": config.get("user_agent"),
                                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
-                    "timeout": config.get("fetch_timeout"),
+                    "timeout": _conn_timeout(config.get("fetch_timeout")),
                     "stream": True}
+    host = urlparse(url).netloc.lower()
     resp = None
+    if host in _MOBILE_HOSTS:
+        # 该域名已知桌面 UA 会被 403, 直接用移动 UA 抓(省一次慢请求)
+        r = _mobile_retry(url, config.get("fetch_timeout"), True)
+        if r is not None:
+            resp = r
     for verify in (True, False):
+        if resp is not None:
+            break
         try:
             resp = requests.get(url, verify=verify, **fetch_kwargs)
             resp.raise_for_status()
@@ -140,12 +169,19 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
         except requests.exceptions.HTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", 0)
             if code in (401, 403):     # 桌面 UA 被拒 -> 移动 UA 兜底(公开 JSON 接口常可通)
+                _MOBILE_HOSTS.add(host)
                 r2 = _mobile_retry(url, config.get("fetch_timeout"), verify)
                 if r2 is not None:
                     resp = r2
                     break
             return f"抓取失败: {e}"
         except requests.RequestException as e:
+            # 桌面 UA 超时/连接被断(如微博): 也试一次移动 UA(部分站点只对移动端放行)
+            r2 = _mobile_retry(url, config.get("fetch_timeout"), verify)
+            if r2 is not None:
+                _MOBILE_HOSTS.add(host)
+                resp = r2
+                break
             return f"抓取失败: {e}"
     if resp is None:
         return "抓取失败: 未知错误"
@@ -155,8 +191,8 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
         return f"JSON数据: {url}\n\n" + (resp.text or "")[:max_chars]
     if ctype.startswith("image/"):
         resp.close()
-        return (f"[图片文件 {ctype}] 无法转换为文本。"
-                "图片应作为附件由多模态模型直接查看, 请勿抓取图片链接。")
+        return (f"图片文件: {url} ({ctype}) — 无法转为文本。"
+                "如需查看图片内容(截图/榜单/图表), 请调用 view_image 工具传入该图片链接。")
     resp.content  # 触发下载
 
     # PDF 文件: 提取文本(财报公告/公告 PDF 常见)
@@ -191,6 +227,13 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
         return f"抓取成功但未提取到正文: {url}"
 
     head = f"标题: {title}\nURL: {url}\n\n" if title else ""
+    # 页面中的图片链接(截图/图表/信息图)放在最前, 防止正文很长被截断后看不到;
+    # 提示可用 view_image 直接看图
+    imgs = re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", md)
+    imgs = list(dict.fromkeys(imgs))[:24]
+    if imgs:
+        head += ("[页面图片链接] 若正文信息不足, 可用 view_image 查看以下图片:\n"
+                 + "\n".join(imgs) + "\n\n")
     full = head + md[: max_chars]
     if len(md) > max_chars:
         full += f"\n\n...(正文已截断, 原文 {len(md)} 字符, 展示前 {max_chars} 字符)"

@@ -215,12 +215,32 @@ def _match_question(prompt):
     return None
 
 
+_FILLER = r"(?:\s|epoch|第|个|轮|和|与|及|and|、|,|，|~|-|到|至)*"
+
+
+def _multi_chunk_hit(tok, low):
+    """等价写法匹配: 如标准 '2, 6' 命中 'epoch 2 和 epoch 6'
+    把 token 拆成字母数字块, 块之间允许空白/连接词/单位词, 数字边界防误命中"""
+    chunks = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", tok.lower())
+    if len(chunks) < 2:
+        return False
+    pat = r"(?<!\d)" + _FILLER.join(re.escape(c) for c in chunks) + r"(?!\d)"
+    return re.search(pat, low) is not None
+
+
 def grade_answer(kq, ans):
-    """返回 (passed, missing_tokens): 每组 expect 任一命中即过"""
+    """返回 (passed, missing_tokens): 每组 expect 任一命中即过
+    空白差异(如 '2009 年 9 月 5 日' 与 '2009年9月5日') 视为等价,
+    枚举项之间夹连接词/单位词(如 'epoch 2 和 epoch 6' 对应 '2, 6') 也视为等价"""
     low = (ans or "").lower()
+    compact = re.sub(r"\s+", "", low)
     missing = []
     for group in kq["expect"]:
-        if not any(tok.lower() in low for tok in group):
+        hit = any((tok.lower() in low)
+                  or (re.sub(r"\s+", "", tok.lower()) in compact)
+                  or _multi_chunk_hit(tok, low)
+                  for tok in group)
+        if not hit:
             missing.append("/".join(group))
     return (not missing), missing
 

@@ -213,13 +213,40 @@ def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
     return out
 
 
+_TAVILY_SESS = None
+
+
+def _tavily_log(msg: str):
+    """诊断日志(系统临时目录, 只记状态/异常, 不含 key 与查询词)"""
+    try:
+        import tempfile
+        import time as _t
+        from pathlib import Path as _P
+        p = _P(tempfile.gettempdir()) / "dsh_tavily.log"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(_t.strftime("%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def _get_tavily_session() -> requests.Session:
+    """Tavily 专用直连会话: 不受平台注入的代理/临时 CA 影响"""
+    global _TAVILY_SESS
+    if _TAVILY_SESS is None:
+        s = requests.Session()
+        s.trust_env = False
+        s.headers.update(_HEADERS)
+        _TAVILY_SESS = s
+    return _TAVILY_SESS
+
+
 def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
     """后端: Tavily 官方搜索 API (POST https://api.tavily.com/search)
     需要 config.tavily_api_key 或环境变量 TAVILY_API_KEY, 未配置时静默跳过"""
+    import time
     key = (config.get("tavily_api_key") or "").strip()
     if not key:
         return []
-    s = sess or _get_session(False)
     payload = {
         "query": query,
         "max_results": max(int(top_k), 5),
@@ -227,39 +254,54 @@ def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
         "include_answer": False,
         "include_raw_content": False,
     }
+    url = "https://api.tavily.com/search"
+    hdrs = {"Authorization": f"Bearer {key}",
+            "Content-Type": "application/json"}
+    timeout = max(int(config.get("fetch_timeout")), 15)
+    t0 = time.time()
+    r = None
+    errs = []
+    # 依次尝试: 专用直连会话(系统根证书) -> 平台会话(环境代理/临时 CA)
+    attempts = [_get_tavily_session()]
     try:
-        timeout = max(int(config.get("fetch_timeout")), 15)
-        r = s.post("https://api.tavily.com/search", json=payload,
-                   headers={"Authorization": f"Bearer {key}",
-                            "Content-Type": "application/json"},
-                   timeout=timeout)
-        if r.status_code != 200 and s is _get_session(False):
-            # 直连不可达时用继承环境代理的会话再试一次
-            p = _get_session(True)
-            if p is not s:
-                r = p.post("https://api.tavily.com/search", json=payload,
-                           headers={"Authorization": f"Bearer {key}",
-                                    "Content-Type": "application/json"},
-                           timeout=timeout)
-        if r.status_code != 200:
-            return []
-        data = r.json()
+        envs = _get_session(True)
+        if envs is not attempts[0]:
+            attempts.append(envs)
     except Exception:
+        pass
+    for s in attempts:
+        try:
+            r = s.post(url, json=payload, headers=hdrs, timeout=timeout)
+            errs.append(f"status={r.status_code}")
+            if r.status_code == 200:
+                break
+        except Exception as e:
+            errs.append(f"{type(e).__name__}:{str(e)[:100]}")
+            r = None
+    dt = time.time() - t0
+    if r is None or r.status_code != 200:
+        _tavily_log(f"{dt:.1f}s FAIL {' | '.join(errs)}")
+        return []
+    try:
+        data = r.json()
+    except Exception as e:
+        _tavily_log(f"{dt:.1f}s BADJSON {type(e).__name__}: {e}")
         return []
     out = []
     for it in data.get("results") or []:
-        url = (it.get("url") or "").strip()
-        if not url.startswith("http"):
+        url_i = (it.get("url") or "").strip()
+        if not url_i.startswith("http"):
             continue
         out.append({
             "title": (it.get("title") or "").strip(),
-            "url": url,
+            "url": url_i,
             "snippet": _clean_snippet(it.get("content") or "")[:400],
             "score": it.get("score"),
             "backend": "tavily",
         })
         if len(out) >= top_k:
             break
+    _tavily_log(f"{dt:.1f}s OK n={len(out)} ({' | '.join(errs)})")
     return out
 
 
