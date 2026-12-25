@@ -431,26 +431,40 @@ def _load_image_data_url(url: str, deadline=None):
         if not raw:
             return None, f"图片下载失败: {last or '未知原因'}"
         mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-        # 压缩/缩放: 控制 base64 体积(过大时重编码 JPEG); 小图适当放大便于读图
+        # 压缩/缩放: 控制 base64 体积; 小图放大到约 1000px 便于看清折线/刻度
         try:
             from PIL import Image
             im = Image.open(io.BytesIO(raw))
-            big = max(im.size) > 1400
-            if big:
+            changed = False
+            if max(im.size) > 1400:
                 im.thumbnail((1400, 1400))
-            elif max(im.size) < 800:
-                f = 2.0 if max(im.size) < 500 else 1.6
-                im = im.resize((int(im.size[0] * f), int(im.size[1] * f)),
-                               Image.LANCZOS)
-                big = True
-            if big or len(raw) > 300 * 1024 or mime != "image/jpeg":
-                if im.mode not in ("RGB", "L"):
-                    im = im.convert("RGB")
-                buf = io.BytesIO()
-                im.save(buf, "JPEG", quality=88)
-                if big or len(buf.getvalue()) < len(raw):
-                    raw = buf.getvalue()
-                    mime = "image/jpeg"
+                changed = True
+            elif max(im.size) < 750:
+                f = min(3.0, 1000.0 / max(1, max(im.size)))
+                if f > 1.2:
+                    im = im.resize((max(1, int(im.size[0] * f)),
+                                    max(1, int(im.size[1] * f))),
+                                   Image.LANCZOS)
+                    changed = True
+            want_png = (mime == "image/png")
+            if changed or len(raw) > 300 * 1024 or not want_png:
+                if want_png and not changed and len(raw) <= 1200 * 1024:
+                    pass    # 原 PNG 已合适, 不重编码
+                else:
+                    if im.mode not in ("RGB", "L"):
+                        im = im.convert("RGB")
+                    buf = io.BytesIO()
+                    if want_png:
+                        im.save(buf, "PNG", optimize=True)
+                        if len(buf.getvalue()) > 1200 * 1024:
+                            buf = io.BytesIO()
+                            im.save(buf, "JPEG", quality=90)
+                            want_png = False
+                    else:
+                        im.save(buf, "JPEG", quality=90)
+                    if changed or len(buf.getvalue()) < len(raw):
+                        raw = buf.getvalue()
+                        mime = "image/png" if want_png else "image/jpeg"
         except Exception:
             pass
         data_url = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
