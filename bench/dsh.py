@@ -96,7 +96,8 @@ BENCH_SYSTEM = (
     "- 检索网络新词/专有名词时可用引号精确匹配, 避免被分词拆散;\n"
     "- 抓到的页面正文缺少关键信息但 web_fetch 结果开头列出了 [页面图片链接] "
     "(榜单截图/折线图/图表/数据图)时, 必须立即把图片链接传给 view_image "
-    "直接看图提取信息, 不要继续无谓搜索, 也不要因此放弃作答;\n"
+    "直接看图提取信息, 不要继续无谓搜索, 也不要因此放弃作答; "
+    "每张图片只需看一次, 看完直接读取数据点作答, 不要反复查看同一张图;\n"
     "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
@@ -430,18 +431,23 @@ def _load_image_data_url(url: str, deadline=None):
         if not raw:
             return None, f"图片下载失败: {last or '未知原因'}"
         mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-        # 压缩/缩放: 控制 base64 体积(过大时重编码 JPEG)
+        # 压缩/缩放: 控制 base64 体积(过大时重编码 JPEG); 小图适当放大便于读图
         try:
             from PIL import Image
             im = Image.open(io.BytesIO(raw))
             big = max(im.size) > 1400
             if big:
                 im.thumbnail((1400, 1400))
+            elif max(im.size) < 800:
+                f = 2.0 if max(im.size) < 500 else 1.6
+                im = im.resize((int(im.size[0] * f), int(im.size[1] * f)),
+                               Image.LANCZOS)
+                big = True
             if big or len(raw) > 300 * 1024 or mime != "image/jpeg":
                 if im.mode not in ("RGB", "L"):
                     im = im.convert("RGB")
                 buf = io.BytesIO()
-                im.save(buf, "JPEG", quality=82)
+                im.save(buf, "JPEG", quality=88)
                 if big or len(buf.getvalue()) < len(raw):
                     raw = buf.getvalue()
                     mime = "image/jpeg"
@@ -598,6 +604,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
 
     final = ""
     view_images = []  # 本轮已加载的 view_image 图片 parts(收尾时仍可看图)
+    viewed_urls = set()  # 已查看过的图片链接, 防止重复看同一张图耗光时间
     for _round in range(MAX_ROUNDS):
         if deadline - time.time() < 15:
             trace.assistant("[soft_deadline] 时间将到, 强制收尾")
@@ -636,7 +643,17 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
             except json.JSONDecodeError:
                 args = {}
             if name == "view_image":
-                result, img_parts = _view_image_tool(args, deadline=deadline - 3)
+                vkey = str(args.get("url") or args.get("image_url")
+                           or "").strip().lower()
+                if vkey and vkey in viewed_urls:
+                    result = ("该图片已经通过 view_image 查看过, 不要重复查看同一张图; "
+                              "请直接基于你已看到的图片内容作答。")
+                    img_parts = None
+                else:
+                    result, img_parts = _view_image_tool(
+                        args, deadline=deadline - 3)
+                    if vkey:
+                        viewed_urls.add(vkey)
                 if img_parts:
                     pending_images.append(img_parts)
                     view_images.append(img_parts)
