@@ -292,8 +292,27 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
         verify = kw.get("verify", True)
         try:
             import requests
-            resp = requests.post(url, json=payload, headers=headers,
-                                 timeout=to, verify=verify)
+            resp = None
+            for _r429 in range(2):
+                resp = requests.post(url, json=payload, headers=headers,
+                                     timeout=to, verify=verify)
+                if resp.status_code != 429 or _r429 == 1:
+                    break
+                # 网关/上游限流冷却: 解析 reset_at, 在预算内等冷却结束再试一次
+                wait = 0.0
+                try:
+                    err = (resp.json().get("error") or {})
+                    rst = err.get("reset_at")
+                    if isinstance(rst, (int, float)):
+                        wait = rst / 1000.0 - time.time() + 1.0
+                except Exception:
+                    pass
+                rem = (deadline - time.time()) if deadline is not None else 600.0
+                if wait > 0 and wait <= rem - 8:
+                    trace.assistant(f"[rate_wait] 429 冷却中, 等待 {wait:.0f}s 后重试")
+                    time.sleep(wait)
+                    continue
+                break
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
                 trace.assistant(f"[model_attempt{i}] {last_err}")
@@ -440,7 +459,7 @@ def _load_image_data_url(url: str, deadline=None):
                 im.thumbnail((1400, 1400))
                 changed = True
             elif max(im.size) < 750:
-                f = min(3.0, 1000.0 / max(1, max(im.size)))
+                f = min(3.0, 1300.0 / max(1, max(im.size)))
                 if f > 1.2:
                     im = im.resize((max(1, int(im.size[0] * f)),
                                     max(1, int(im.size[1] * f))),
@@ -482,6 +501,8 @@ def _view_image_tool(args: dict, deadline=None):
     if not data_url:
         return f"view_image 失败: {err}", None
     note = ("图片已加载, 请在紧随其后的图片消息中查看图片内容并提取所需信息。")
+    q = (q + "\n（请先核对坐标轴刻度再读数；若是折线/柱状图，须逐个整数刻度"
+            "比对各条曲线的数值高低或取点，不要只凭整体印象作答。）")
     parts = [{"type": "text", "text": q},
              {"type": "image_url", "image_url": {"url": data_url}}]
     return note, parts
