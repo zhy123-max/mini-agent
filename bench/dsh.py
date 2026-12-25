@@ -826,6 +826,12 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     t = (text or "").strip()
     if not t:
         return True
+    # 0) 只吐了一个链接(附带几个关键词) 不算作答: 仍须继续检索或直接给答案值
+    if re.match(r"^https?://", t):
+        rest = re.sub(r"https?://\S+", "", t)
+        rest = re.sub(r"[\s,，;；、\"'“”‘’()（）\[\]【】]+", "", rest)
+        if len(rest) < 50 and not re.search(r"(是|为|对应|共计|答案|日期|分别)", rest):
+            return True
     # 1) 思考标记或幻觉工具调用残留
     if re.search(r"</?think>|<tool[a-z_]*>|\[web_search\]|\[web_fetch\]", t):
         return True
