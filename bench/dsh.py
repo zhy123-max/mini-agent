@@ -546,6 +546,35 @@ def _reasoning_conclusion(reasoning: str) -> str:
     return " ".join(zh_sents[-3:]).strip()
 
 
+_PAGE_IMGS_BANNER = "[页面图片链接]"
+
+
+def _auto_page_image(result: str) -> str:
+    """短图文页(正文很短且只含 1~2 张图)返回主图链接供自动看图
+    长文/多图页面不自动看, 仍由模型从 [页面图片链接] 列表里挑选"""
+    if not result or _PAGE_IMGS_BANNER not in result:
+        return ""
+    if result.startswith(("抓取失败", "图片文件:", "工具 ")):
+        return ""
+    head, _, rest = result.partition("\n\n")
+    if not (head.startswith("标题") or "URL: http" in head):
+        return ""
+    imgs = re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", rest)
+    if not imgs:
+        imgs = re.findall(r"(?m)^(https?://\S+)$", rest)
+    imgs = [u for u in dict.fromkeys(imgs)
+            if not re.search(r"(logo|icon|avatar|qrcode|qr_code|\.gif)", u, re.I)]
+    if not (1 <= len(imgs) <= 2):
+        return ""
+    text = re.sub(r"^\[页面图片链接\][^\n]*\n(?:https?://[^\n]+\n?)*", "",
+                  rest, flags=re.M)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"(?m)^https?://\S+$", "", text)
+    if len(re.sub(r"\s+", "", text)) > 500:
+        return ""
+    return imgs[0]
+
+
 def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
                        images=None):
     """用全新的干净上下文 + 已收集的检索信息, 强制模型直接给最终答案
@@ -659,6 +688,21 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                     view_images.append(img_parts)
             else:
                 result = run_tools_direct(name, args, deadline=deadline - 3)
+                # 短图文页(如微博/公告截图帖): 正文极短且只带一张图时自动看图
+                if name == "web_fetch":
+                    auto_u = _auto_page_image(result)
+                    if auto_u and auto_u.lower() not in viewed_urls:
+                        viewed_urls.add(auto_u.lower())
+                        ares, aparts = _view_image_tool(
+                            {"url": auto_u,
+                             "question": "这是页面正文配图(榜单/截图/图表), "
+                                         "请识别其中的文字与数据用于作答。"},
+                            deadline=deadline - 3)
+                        trace.assistant(
+                            f"[auto_view_image] {auto_u[:160]} -> {ares[:100]}")
+                        if aparts:
+                            pending_images.append(aparts)
+                            view_images.append(aparts)
             trace.tool(name, args, result)
             tool_log.append((name, args, result))
             messages.append({"role": "tool",

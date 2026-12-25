@@ -20,6 +20,9 @@ _NOISE_TAGS = ("script", "style", "noscript", "iframe", "svg",
 # 避免每次都先等一次 403 再重试(对被反爬且响应慢的站点可省一半时间)
 _MOBILE_HOSTS = set()
 
+# 连续超时/被拒的域名计数: 达到阈值后本次进程内直接跳过, 不再浪费整段超时
+_FAIL_HOSTS = {}
+
 # 桌面 UA 被 403 时改用的移动 UA (知乎等站点对公开 JSON 接口只放行移动端)
 _MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
@@ -149,6 +152,8 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
                     "timeout": _conn_timeout(config.get("fetch_timeout")),
                     "stream": True}
     host = urlparse(url).netloc.lower()
+    if _FAIL_HOSTS.get(host, 0) >= 2:
+        return (f"抓取失败: 站点 {host} 本次已多次超时/被拒, 已跳过(请改用其他信息源)")
     resp = None
     if host in _MOBILE_HOSTS:
         # 该域名已知桌面 UA 会被 403, 直接用移动 UA 抓(省一次慢请求)
@@ -174,6 +179,7 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
                 if r2 is not None:
                     resp = r2
                     break
+                _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 1
             return f"抓取失败: {e}"
         except requests.RequestException as e:
             # 桌面 UA 超时/连接被断(如微博): 也试一次移动 UA(部分站点只对移动端放行)
@@ -182,6 +188,7 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
                 _MOBILE_HOSTS.add(host)
                 resp = r2
                 break
+            _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 2
             return f"抓取失败: {e}"
     if resp is None:
         return "抓取失败: 未知错误"
