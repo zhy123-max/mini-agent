@@ -49,7 +49,7 @@ CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
 MAX_ROUNDS = 6
 MODEL_TIMEOUT = 60
 # 单题总时间预算(秒): 平台每题限时 180s, 留足余量保证强制收尾后还能输出答案
-BENCH_BUDGET = 150
+BENCH_BUDGET = 162
 # 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
 # web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
 TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "crawl_list": 26,
