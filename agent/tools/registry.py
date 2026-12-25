@@ -88,11 +88,21 @@ TOOLS_SCHEMA = [
 ]
 
 
+def _normalize_args(name: str, args: dict) -> dict:
+    """模型按 schema 传 url, 而 crawl_site 的实现参数名是 start_url: 统一在此转换"""
+    if name == "crawl_site" and isinstance(args, dict) and "url" in args \
+            and "start_url" not in args:
+        args = dict(args)
+        args["start_url"] = args.pop("url")
+    return args
+
+
 def call_tool(name: str, args: dict) -> str:
     """按名称调用工具; 异常时返回错误文本而不是抛出, 保证 Agent 循环健壮"""
     impl = _TOOLS_IMPL.get(name)
     if impl is None:
         return f"未知工具: {name}"
+    args = _normalize_args(name, args or {})
     try:
         return str(impl(**args))
     except Exception as e:

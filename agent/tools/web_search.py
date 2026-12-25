@@ -257,7 +257,8 @@ def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
     url = "https://api.tavily.com/search"
     hdrs = {"Authorization": f"Bearer {key}",
             "Content-Type": "application/json"}
-    timeout = max(int(config.get("fetch_timeout")), 15)
+    # 连接 5s / 读取 10s: Tavily 正常 0.8~2.5s 返回; 连接超时由外层搜索窗口(10s)兜底
+    timeout = (5, 10)
     t0 = time.time()
     r = None
     errs = []
@@ -427,13 +428,16 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
             jobs.append((f"{tag}@direct", fn, q, _get_session(False)))
             jobs.append((f"{tag}@proxy", fn, q, _get_session(True)))
 
-    # 并发执行; 10s 截止, 已有结果且过 4s 提前返回
+    # 并发执行; 10s 截止, 已有≥2个后端结果且过 4s 提前返回
+    # (但 Tavily 还在跑时多等一会儿: 它的结果质量最高, 通常 1~2.5s 就回,
+    #  只因偶尔慢一点就被提前返回截掉, 会明显拉低检索质量)
     used, all_results = set(), []
     pool = cf.ThreadPoolExecutor(max_workers=max(len(jobs), 4))
     futs = {pool.submit(fn, q, top_k, sess): label
             for label, fn, q, sess in jobs}
     deadline = time.time() + 10
     fast_exit = time.time() + 4
+    tavily_wait = time.time() + 7
     pending = set(futs)
     while pending and time.time() < deadline:
         done, pending = cf.wait(pending, timeout=1.5,
@@ -447,7 +451,9 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
                 used.add(futs[f].split("@")[0])
                 all_results.append(r)
         if len(used) >= 2 and time.time() > fast_exit:
-            break  # 已有≥2个后端结果, 不再等挂起/限流的后端
+            tav_pending = any(futs[f] == "tavily" for f in pending)
+            if not tav_pending or time.time() > tavily_wait:
+                break  # 不再等挂起/限流的后端
     pool.shutdown(wait=False, cancel_futures=True)
 
     fused = fuse_results(all_results, query)[: top_k * 2]

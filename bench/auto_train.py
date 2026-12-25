@@ -231,8 +231,10 @@ def _multi_chunk_hit(tok, low):
 def grade_answer(kq, ans):
     """返回 (passed, missing_tokens): 每组 expect 任一命中即过
     空白差异(如 '2009 年 9 月 5 日' 与 '2009年9月5日') 视为等价,
-    枚举项之间夹连接词/单位词(如 'epoch 2 和 epoch 6' 对应 '2, 6') 也视为等价"""
+    枚举项之间夹连接词/单位词(如 'epoch 2 和 epoch 6' 对应 '2, 6') 也视为等价;
+    行首清单序号(如 '16. 2024-09-18 ...')不算答案内容, 先剥掉防止误命中"""
     low = (ans or "").lower()
+    low = re.sub(r"(?m)^\s*\d{1,3}\s*[.、)]\s*", "", low)
     compact = re.sub(r"\s+", "", low)
     missing = []
     for group in kq["expect"]:

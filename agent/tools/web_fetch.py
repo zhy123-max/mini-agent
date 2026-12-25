@@ -22,6 +22,8 @@ _MOBILE_HOSTS = set()
 
 # 连续超时/被拒的域名计数: 达到阈值后本次进程内直接跳过, 不再浪费整段超时
 _FAIL_HOSTS = {}
+# 本次进程内成功抓到过正文的域名: 偶发超时不再一次就拉黑(网络抖动很常见)
+_OK_HOSTS = set()
 
 # 桌面 UA 被 403 时改用的移动 UA (知乎等站点对公开 JSON 接口只放行移动端)
 _MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
@@ -141,6 +143,18 @@ def _pdf_to_text(data: bytes) -> str:
         return ""
 
 
+_WEIBO_MID_RE = re.compile(
+    r"(?:weibo\.com/\d+/|m\.weibo\.cn/status/|m\.weibo\.cn/statuses/show\?id=)"
+    r"([A-Za-z0-9]{16})")
+
+
+def _weibo_mirror(url: str) -> str:
+    """微博正文页(weibo.com/<uid>/<mid> 等)反爬到拿不到正文时, 返回同一微博的
+    新浪新闻公开转载页链接(正文 + 配图); 不是微博链接则返回空串"""
+    m = _WEIBO_MID_RE.search(url or "")
+    return f"https://www.sina.cn/news/detail/{m.group(1)}.html" if m else ""
+
+
 def fetch_markdown(url: str, max_chars: int | None = None) -> str:
     """抓取 URL 并转为 Markdown 正文, 失败返回错误说明文本"""
     max_chars = max_chars or config.get("fetch_max_chars")
@@ -189,7 +203,9 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
                 _MOBILE_HOSTS.add(host)
                 resp = r2
                 break
-            _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 2
+            # 超时/断连: 从没成功过的站直接计 2(避免反复 28s 超时); 抓成功过的站只计 1
+            _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + (
+                1 if host in _OK_HOSTS else 2)
             return f"抓取失败: {e}"
     if resp is None:
         return "抓取失败: 未知错误"
@@ -232,7 +248,15 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
     # 压缩多余空行
     md = re.sub(r"\n{3,}", "\n\n", md).strip()
     if not md:
+        # 微博正文页只吐 JS 壳: 改抓同一微博的新浪转载页(正文+榜单配图)
+        mir = _weibo_mirror(url)
+        if mir and mir != url:
+            alt = fetch_markdown(mir, max_chars=max_chars)
+            if alt.startswith("标题"):
+                return ("[镜像页] 原微博页未能提取正文, 以下为同一微博的新浪转载页:\n"
+                        + alt)
         return f"抓取成功但未提取到正文: {url}"
+    _OK_HOSTS.add(host)
 
     head = f"标题: {title}\nURL: {url}\n\n" if title else ""
     # 页面中的图片链接(截图/图表/信息图)放在最前, 防止正文很长被截断后看不到;

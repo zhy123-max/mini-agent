@@ -46,7 +46,7 @@ PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
               "ALL_PROXY", "all_proxy")
 CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
            "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
-MAX_ROUNDS = 6
+MAX_ROUNDS = 9
 MODEL_TIMEOUT = 60
 # 单题总时间预算(秒): 平台每题限时 180s, 留足余量保证强制收尾后还能输出答案
 BENCH_BUDGET = 162
@@ -97,7 +97,10 @@ BENCH_SYSTEM = (
     "- 抓到的页面正文缺少关键信息但 web_fetch 结果开头列出了 [页面图片链接] "
     "(榜单截图/折线图/图表/数据图)时, 必须立即把图片链接传给 view_image "
     "直接看图提取信息, 不要继续无谓搜索, 也不要因此放弃作答; "
-    "每张图片只需看一次, 看完直接读取数据点作答, 不要反复查看同一张图;\n"
+    "每张图片只需看一次, 看完直接读取数据点作答, 不要反复查看同一张图; "
+    "读折线/柱状图时先核对横轴各标注刻度的位置, 数清相邻标注刻度之间的数据点个数以确定"
+    "整数横坐标(第一个数据点不一定在 0 或 1 刻度上), 再逐点列出每个整数刻度的读数并比较"
+    "各曲线的数值高低, 不要用区间概括跳过个别点;\n"
     "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
     "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
     "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
@@ -316,6 +319,29 @@ def model_call(baseurl: str, key: str, messages: list, tools: list | None,
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
                 trace.assistant(f"[model_attempt{i}] {last_err}")
+                # 多模态消息数组被上游判为格式非法时: 展平成纯文本再试一次
+                # (图片内容已在之前的工具/看图轮次里看过, 这里只丢图不丢文字)
+                if (resp.status_code == 400 and "invalid content" in resp.text[:400]
+                        and any(isinstance(m.get("content"), list) for m in messages)):
+                    flat = []
+                    for m in messages:
+                        c = m.get("content")
+                        if isinstance(c, list):
+                            txt = "\n".join(p.get("text", "") for p in c
+                                            if isinstance(p, dict))
+                            m = dict(m, content=txt)
+                        flat.append(m)
+                    messages = flat
+                    payload["messages"] = flat
+                    try:
+                        resp = requests.post(url, json=payload, headers=headers,
+                                             timeout=to, verify=verify)
+                        if resp.status_code == 200:
+                            choice = resp.json()["choices"][0]
+                            trace.assistant("[model_call] ok (flattened)")
+                            return choice
+                    except Exception as e:
+                        trace.assistant(f"[model_flatten] {type(e).__name__}: {e}")
                 continue
             choice = resp.json()["choices"][0]
             trace.assistant("[model_call] ok (via proxy)")
@@ -341,6 +367,10 @@ def run_tools_direct(name: str, args: dict, deadline=None) -> str:
     if impl is None:
         return f"未知工具: {name}"
     limit = float(TOOL_LIMITS.get(name, 15))
+    if name == "crawl_site" and isinstance(args, dict) and "url" in args \
+            and "start_url" not in args:
+        args = dict(args)
+        args["start_url"] = args.pop("url")
     if deadline is not None:
         rem = deadline - time.time()
         if rem < 2:
@@ -501,8 +531,12 @@ def _view_image_tool(args: dict, deadline=None):
     if not data_url:
         return f"view_image 失败: {err}", None
     note = ("图片已加载, 请在紧随其后的图片消息中查看图片内容并提取所需信息。")
-    q = (q + "\n（请先核对坐标轴刻度再读数；若是折线/柱状图，须逐个整数刻度"
-            "比对各条曲线的数值高低或取点，不要只凭整体印象作答。）")
+    q = (q + "\n（读图要求: ① 若是折线/柱状图, 先核对横轴各标注刻度的位置, 数清相邻两个"
+            "标注刻度之间有几个数据点, 据此确定每个数据点对应的整数横坐标——第一个数据点"
+            "不一定在 0 或 1 刻度上, 不要凭大概位置猜; ② 再用简短表格逐点列出题目所问区间内"
+            "每个整数刻度上各条曲线的读数, 逐点比较高低, 不要用\"第2-5个都更低\"这类区间"
+            "概括跳过任何一点; ③ 最后给出结论。若是截图/榜单/表格, 逐行逐字识别其中的人名、"
+            "数字与名次。）")
     parts = [{"type": "text", "text": q},
              {"type": "image_url", "image_url": {"url": data_url}}]
     return note, parts
@@ -630,9 +664,17 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
     if images:
         if isinstance(ucontent, str):
             ucontent = [{"type": "text", "text": ucontent}]
-        ucontent = list(ucontent) + [{"type": "text", "text":
-                                      "下面是本轮通过 view_image 查看过的图片, "
-                                      "请直接看图提取答案:"}] + list(images[-2:])
+        extra_parts = []
+        for it in images[-2:]:
+            # view_images 里存的是"一组 parts"的列表, 必须摊平后再拼进步骤消息,
+            # 否则 content 里出现嵌套数组, 网关会报 400 invalid content format
+            if isinstance(it, list):
+                extra_parts.extend(p for p in it if isinstance(p, dict))
+            elif isinstance(it, dict):
+                extra_parts.append(it)
+        ucontent = (list(ucontent) + [{"type": "text", "text":
+                                        "下面是本轮通过 view_image 查看过的图片, "
+                                        "请直接看图提取答案:"}] + extra_parts)
     choice = model_call(baseurl, key, [
         {"role": "system", "content": BENCH_SYSTEM},
         {"role": "user", "content": ucontent}],
@@ -685,7 +727,9 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                 trace.assistant(final[:4000])
                 break
             # 思考泄露/垃圾回答: 不当作最终答案, 追加纠偏消息继续循环
-            trace.assistant("[garbage_guard] 疑似思考泄露/垃圾回答, 纠偏重试")
+            trace.assistant("[garbage_guard] 疑似思考泄露/垃圾回答, 纠偏重试: "
+                            + (final or (msg.get("content") or ""))[:160]
+                            .replace("\n", " "))
             messages.append({"role": "assistant",
                              "content": (msg.get("content") or "")[:2000]})
             messages.append({"role": "user", "content":
