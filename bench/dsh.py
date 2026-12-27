@@ -754,7 +754,7 @@ def _auto_page_image(result: str) -> str:
     return imgs[0]
 
 
-def _clip_tool_result(s, limit: int = 7000) -> str:
+def _clip_tool_result(s, limit: int = 5500) -> str:
     """把工具返回截到模型上下文可承受的长度: 保留开头 + 结尾(表格/更新日志常在页尾)"""
     s = s or ""
     if len(s) <= limit:
@@ -774,7 +774,7 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
         f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n"
         f"{_clip_tool_result(result, 2400)}"
         for name, args, result in tool_log)
-    summary = summary[-9000:] or "(无检索结果)"
+    summary = summary[-7000:] or "(无检索结果)"
     ucontent = _prompt_with_text(
         prompt,
         f"\n\n以下是已经完成的检索信息(仅供你作答参考, "
@@ -1103,6 +1103,11 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
                 r"搜索|检索|验证|看看|打开|抓取)", last) and not re.search(
                 r"(答案|结论|结果)(是|为|:|：)|[=→]", last):
             return True
+    # 4e) 直接把搜索结果原文倒出来当答案: "Searched the web. Results are below. Result 1: ..."
+    if re.match(r"^(Searched the web|Web search results|Search results|Results are below|"
+                r"Here are the (search )?results|Result\s*1\s*:)", t, re.I) or (
+            re.search(r"Result\s*1\s*:", t) and re.search(r"Result\s*2\s*:", t)):
+        return True
     # 4d) 转述/朗读页面而不是作答: "有趣的是，这个页面似乎提到：…"
     head = t[:40]
     if re.match(r"^(有趣的是|有意思的是|令人惊讶的是)", head) or re.search(
