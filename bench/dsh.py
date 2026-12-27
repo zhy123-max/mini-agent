@@ -39,7 +39,9 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
 
-from agent.tools import crawler, listing, web_fetch, web_search
+from agent import skills
+from agent.tools import chart as chart_tool
+from agent.tools import crawler, listing, web_extract, web_fetch, web_search
 from agent.tools.registry import TOOLS_SCHEMA
 
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
@@ -52,8 +54,8 @@ MODEL_TIMEOUT = 60
 BENCH_BUDGET = 162
 # 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
 # web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
-TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "crawl_list": 26,
-               "crawl_site": 26}
+TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "web_extract": 26,
+               "crawl_list": 26, "crawl_site": 26, "chart_read": 20}
 
 
 def _load_profile():
@@ -81,62 +83,75 @@ def _load_profile():
             pass
         break
 
+_SKILL_LIST = ", ".join(skills.names())
 BENCH_SYSTEM = (
-    "你是参赛 Agent dsh, 以联网搜索/爬虫能力为核心。可用工具:\n"
-    "1. web_search: 多引擎融合联网搜索;\n"
-    "2. web_fetch: 抓取网页正文转 Markdown;\n"
-    "3. crawl_site: BFS 爬取站点摘要;\n"
-    "4. crawl_list: 列表栏目页自动翻页+按日期区间计数(官网通知统计专用);\n"
-    "5. view_image: 查看一张图片的内容(视觉识别), 传入图片 http(s) 链接即可。\n"
-    "规则:\n"
-    "- 涉及实时信息/网址/最新数据时调用 web_search, 需要细节再 web_fetch;\n"
-    "- 每题限时, 节约调用: 通常 1-2 次搜索 + 1-2 次抓取足够, 不要反复搜索;\n"
-    "- 同一 URL 抓取失败后不要换协议重试, 立即换信息源(百科/新闻媒体/聚合页);\n"
-    "- 部分站点可能因网络或反爬不可达, 抓取失败时改用搜索摘要或其他可访问的信息源;\n"
-    "- 检索网络新词/专有名词时可用引号精确匹配, 避免被分词拆散;\n"
-    "- 抓到的页面正文缺少关键信息但 web_fetch 结果开头列出了 [页面图片链接] "
-    "(榜单截图/折线图/图表/数据图)时, 必须立即把图片链接传给 view_image "
-    "直接看图提取信息, 不要继续无谓搜索, 也不要因此放弃作答; "
-    "每张图片只需看一次, 看完直接读取数据点作答, 不要反复查看同一张图; "
-    "读折线/柱状图时先核对横轴各标注刻度的位置, 数清相邻标注刻度之间的数据点个数以确定"
-    "整数横坐标(第一个数据点不一定在 0 或 1 刻度上), 再逐点列出每个整数刻度的读数并比较"
-    "各曲线的数值高低, 不要用区间概括跳过个别点;\n"
-    "- 若提示词带图片附件, 你可以直接看到图片内容, 优先按图片信息作答;\n"
-    "- 引用信息注明来源链接; 不确定就明说, 严禁编造;\n"
-    "- 严禁把抓取失败/报错信息当作回答: 工具失败就换源或用已有检索结果作答;\n"
-    "- 最终回答必须逐项给出题目要求的具体值(数字/名称/日期/编号), 简短完整, "
-    "不要只给链接; 数字记法与题目一致(如 10^6 不要写成 10⁶), 不用表格;\n"
-    "- 最终回答第一句必须直接给出答案结论本身, 严禁以\"已找到/根据检索/"
-    "经过搜索\"等过程描述开头;\n"
-    "- 最终回答里绝对禁止出现搜索查询词或关键词组合列表(那属于工具调用, "
-    "不是回答); 信息不足时给出最接近的可查证信息并注明不确定;\n"
-    "- 学历、职位等身份信息类问题须按检索到的信息注明具体层级/头衔, "
-    "查不到就如实说明不确定;\n"
-    "- 若题目要求生成文件, 在最终回答末尾输出一个 ```hb-files 代码块, "
-    "内容为 JSON 数组: [{\"path\": \"文件名.txt\", \"content\": \"完整文件内容\"}], "
-    "路径用相对路径或纯文件名, 不要用绝对路径;\n"
-    "- 用简体中文, 简洁准确。"
+    "你是联网调研 Agent, 通过工具检索并核实信息后作答。\n"
+    "工作流:\n"
+    "1. 先读懂题目: 明确要交出的具体值(名称/数字/日期/编号/比例)以及判定口径。\n"
+    "2. 检索定位: 用 web_search 找到最可能包含答案的页面, 一手来源优先。\n"
+    "3. 读取核实: 用 web_fetch 打开页面读原文; 抓取失败、正文为空/只有脚本壳或明显残缺时, "
+    "改用 web_extract(云阅读服务)再读一次。页面里的图表/截图用 view_image 查看, "
+    "细节看不清时用 view_image 的 region 参数裁剪放大再看; 折线图需要精确比较两条曲线时, "
+    "用 chart_read 得到像素级逐点比较表。\n"
+    "4. 交叉验证: 关键数值尽量得到原文或第二个来源佐证; 冲突时按题目口径取舍。\n"
+    "5. 作答: 第一句直接给出答案本身, 逐项列出题目要求的具体值, 简短准确。\n"
+    "工具与技能:\n"
+    "- 遇到特定类型的任务(图表读数、列表统计、人物/账号主页字段、论文信息、视频频道统计、"
+    f"多来源核实)且不确定稳妥做法时, 先调用 read_skill 读取对应手册({_SKILL_LIST})再动手。\n"
+    "- 时间有限: 通常 1~2 次搜索加 1~3 次读取足够; 同一来源失败不要反复重试, 换来源或换工具。\n"
+    "- 部分站点不可达是常态, 不要因此放弃, 更不要把报错信息当成答案。\n"
+    "硬性约束:\n"
+    "- 不编造; 确实查不到时给出最接近的可查证信息并注明不确定。\n"
+    "- 最终回答里不要出现工具名、JSON 参数、搜索词堆叠或思考过程; 不要用表格。\n"
+    "- 题目问'涉及什么领域/专业/类别'时, 用具体、常用的类别名称作答(贴合检索到的原文表述), "
+    "不要只给更宽泛的上位词(例如不要只写'军事''法律'这类大词)。\n"
+    "- 数字记法与题目一致(如 10^6 不要写成 10⁶)。\n"
+    "- 若题目要求生成文件, 在回答末尾附一个 ```hb-files 代码块, 内容为 JSON 数组: "
+    '[{"path": "文件名.txt", "content": "完整文件内容"}], 路径用相对路径或纯文件名;\n'
+    "- 用简体中文回答。"
 )
 
-# 额外工具: 查看图片(多模态模型直接看图)
+# 额外工具: 查看图片(多模态模型直接看图), 支持裁剪局部区域放大
 VIEW_IMAGE_TOOL = {
     "type": "function",
     "function": {
         "name": "view_image",
         "description": ("查看一张图片的内容(视觉识别)。用于读取网页中的榜单截图、"
-                        "折线图、图表、信息图等图片里的信息。"),
+                        "折线图、图表、信息图等图片里的信息; "
+                        "可用 region 参数只看图片的某一块局部并自动放大。"),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "图片完整 http(s) 链接"},
                 "question": {"type": "string",
                              "description": "想从图中获取什么信息(可选)"},
+                "region": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": ("可选: 只查看图片的局部区域, 格式 [x0,y0,x1,y1], "
+                                    "取值为 0~1 的相对坐标(左上角 0,0, 右下角 1,1)"),
+                },
             },
             "required": ["url"],
         },
     },
 }
-ALL_TOOLS = list(TOOLS_SCHEMA) + [VIEW_IMAGE_TOOL]
+ALL_TOOLS = list(TOOLS_SCHEMA) + [VIEW_IMAGE_TOOL, {
+    "type": "function",
+    "function": {
+        "name": "chart_read",
+        "description": ("对折线图/曲线图做像素级分析: 自动识别各条彩色曲线、推断等间距数据点、"
+                        "逐点比较曲线高低并检测 x 轴刻度线位置。"
+                        "需要精确比较两条曲线(如哪几个点 A 高于 B)时, 优先用它配合 view_image 读数标签。"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "折线图的完整 http(s) 链接"},
+            },
+            "required": ["url"],
+        },
+    },
+}]
 SOFT_DEADLINE = 115  # 秒, 超过后强制收尾, 保证 180s 限时内合规退出
 
 
@@ -362,8 +377,11 @@ def run_tools_direct(name: str, args: dict, deadline=None) -> str:
     不放在子线程里改 os.environ, 避免超时弃线程后影响后续模型调用)"""
     impl = {"web_search": web_search.web_search,
             "web_fetch": web_fetch.fetch_markdown,
+            "web_extract": lambda url="", **kw: web_extract.extract(url),
             "crawl_site": crawler.crawl_site,
-            "crawl_list": listing.crawl_list}.get(name)
+            "crawl_list": listing.crawl_list,
+            "chart_read": lambda url="", **kw: _chart_read(url),
+            "read_skill": lambda name="", **kw: skills.load(name)}.get(name)
     if impl is None:
         return f"未知工具: {name}"
     limit = float(TOOL_LIMITS.get(name, 15))
@@ -416,8 +434,33 @@ _IMG_UA_MOB = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
                "Mobile/15E148 Safari/604.1")
 
 
-def _load_image_data_url(url: str, deadline=None):
-    """下载图片并转成 data URL(多模态模型直接看图); 返回 (data_url | None, 错误说明)"""
+def _parse_region(region):
+    """解析裁剪区域: [x0,y0,x1,y1] 或 'x0,y0,x1,y1', 相对坐标 0~1; 非法返回 None"""
+    if not region:
+        return None
+    try:
+        if isinstance(region, str):
+            vals = [float(x) for x in re.split(r"[,\s]+", region.strip()) if x]
+        elif isinstance(region, (list, tuple)):
+            vals = [float(x) for x in region]
+        else:
+            return None
+        if len(vals) != 4:
+            return None
+        x0, y0, x1, y1 = vals
+        x0, x1 = max(0.0, min(x0, x1)), min(1.0, max(x0, x1))
+        y0, y1 = max(0.0, min(y0, y1)), min(1.0, max(y0, y1))
+        if x1 - x0 < 0.02 or y1 - y0 < 0.02:
+            return None
+        return x0, y0, x1, y1
+    except Exception:
+        return None
+
+
+def _load_image_data_url(url: str, deadline=None, region=None, prepare=True,
+                         raw_box=None):
+    """下载图片并转成 data URL(多模态模型直接看图); 返回 (data_url | None, 错误说明)
+    region: 可选裁剪区域 [x0,y0,x1,y1](相对坐标 0~1), 裁剪后放大便于看清细节"""
     try:
         import base64
         import io
@@ -479,16 +522,35 @@ def _load_image_data_url(url: str, deadline=None):
                 break
         if not raw:
             return None, f"图片下载失败: {last or '未知原因'}"
+        if raw_box is not None:
+            raw_box["raw"] = raw
+        if not prepare:
+            mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+            return (f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")), ""
         mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-        # 压缩/缩放: 控制 base64 体积; 小图放大到约 1000px 便于看清折线/刻度
+        # 压缩/缩放: 控制 base64 体积; 小图放大便于看清折线/刻度
         try:
             from PIL import Image
             im = Image.open(io.BytesIO(raw))
             changed = False
-            if max(im.size) > 1400:
+            reg = _parse_region(region)
+            if reg is not None:
+                w, h = im.size
+                box = (max(0, int(reg[0] * w)), max(0, int(reg[1] * h)),
+                       min(w, max(1, int(round(reg[2] * w)))),
+                       min(h, max(1, int(round(reg[3] * h)))))
+                if box[2] - box[0] >= 8 and box[3] - box[1] >= 8:
+                    im = im.crop(box)
+                    changed = True
+                    f = min(4.0, 1100.0 / max(1, max(im.size)))
+                    if f > 1.05:
+                        im = im.resize((max(1, int(im.size[0] * f)),
+                                        max(1, int(im.size[1] * f))),
+                                       Image.LANCZOS)
+            if not changed and max(im.size) > 1400:
                 im.thumbnail((1400, 1400))
                 changed = True
-            elif max(im.size) < 750:
+            elif not changed and max(im.size) < 750:
                 f = min(3.0, 1300.0 / max(1, max(im.size)))
                 if f > 1.2:
                     im = im.resize((max(1, int(im.size[0] * f)),
@@ -522,21 +584,49 @@ def _load_image_data_url(url: str, deadline=None):
         return None, f"{type(e).__name__}: {e}"
 
 
+def _chart_read(url: str) -> str:
+    """chart_read 工具: 下载原图 → 像素级曲线比较(不缩放, 保留原始分辨率)"""
+    url = str(url or "").strip()
+    if not url:
+        return "chart_read 需要一个图片链接"
+    data_url, err = _load_image_data_url(url, prepare=False)
+    if not data_url:
+        return f"chart_read 失败: {err}"
+    try:
+        raw = base64.b64decode(data_url.split(",", 1)[1])
+        return chart_tool.analyze_bytes(raw)
+    except Exception as e:
+        return f"chart_read 分析出错: {type(e).__name__}: {e}"
+
+
 def _view_image_tool(args: dict, deadline=None):
     """执行 view_image: 返回 (工具结果文本, 紧随其后的用户图片消息 | None)"""
     url = str(args.get("url") or args.get("image_url") or "").strip()
     q = str(args.get("question") or "").strip() or \
         "请仔细查看这张图片, 提取与题目作答相关的信息。"
-    data_url, err = _load_image_data_url(url, deadline=deadline)
+    region = args.get("region") or args.get("crop")
+    rbox = {}
+    data_url, err = _load_image_data_url(url, deadline=deadline, region=region,
+                                         raw_box=rbox)
     if not data_url:
         return f"view_image 失败: {err}", None
-    note = ("图片已加载, 请在紧随其后的图片消息中查看图片内容并提取所需信息。")
-    q = (q + "\n（读图要求: ① 若是折线/柱状图, 先核对横轴各标注刻度的位置, 数清相邻两个"
-            "标注刻度之间有几个数据点, 据此确定每个数据点对应的整数横坐标——第一个数据点"
-            "不一定在 0 或 1 刻度上, 不要凭大概位置猜; ② 再用简短表格逐点列出题目所问区间内"
-            "每个整数刻度上各条曲线的读数, 逐点比较高低, 不要用\"第2-5个都更低\"这类区间"
-            "概括跳过任何一点; ③ 最后给出结论。若是截图/榜单/表格, 逐行逐字识别其中的人名、"
-            "数字与名次。）")
+    reg = _parse_region(region)
+    if reg is not None:
+        note = ("图片局部区域已裁剪放大, 请在紧随其后的图片消息中查看该区域内容并提取所需信息。")
+    else:
+        note = "图片已加载, 请在紧随其后的图片消息中查看图片内容并提取所需信息。"
+        # 若图片明显是折线图, 自动附带像素级曲线分析(确定性读数, 不受视觉估算误差影响)
+        hint = ""
+        if rbox.get("raw"):
+            try:
+                hint = chart_tool.chart_hint(rbox["raw"])
+            except Exception:
+                hint = ""
+        if hint:
+            note += ("\n\n以下是该图的像素级自动分析结果(可直接用于作答; 轴标签/图例文字仍以图片为准):\n"
+                     + hint)
+            note += ("\n\n该图已完成自动像素分析, 无需再对同一张图做裁剪或重复查看; "
+                     "读图例与坐标轴后直接作答即可。")
     parts = [{"type": "text", "text": q},
              {"type": "image_url", "image_url": {"url": data_url}}]
     return note, parts
@@ -751,8 +841,10 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
             except json.JSONDecodeError:
                 args = {}
             if name == "view_image":
-                vkey = str(args.get("url") or args.get("image_url")
+                vurl = str(args.get("url") or args.get("image_url")
                            or "").strip().lower()
+                ureg = args.get("region") or args.get("crop")
+                vkey = (vurl + ("|" + str(ureg) if ureg else "")) if vurl else ""
                 if vkey and vkey in viewed_urls:
                     result = ("该图片已经通过 view_image 查看过, 不要重复查看同一张图; "
                               "请直接基于你已看到的图片内容作答。")
