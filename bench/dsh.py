@@ -48,10 +48,10 @@ PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
               "ALL_PROXY", "all_proxy")
 CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
            "HTTPS_CA_BUNDLE", "SSL_CA_FILE", "CA_FILE", "SSL_CERT_TFILE")
-MAX_ROUNDS = 9
-MODEL_TIMEOUT = 60
+MAX_ROUNDS = 7
+MODEL_TIMEOUT = 45
 # 单题总时间预算(秒): 平台每题限时 180s, 留足余量保证强制收尾后还能输出答案
-BENCH_BUDGET = 162
+BENCH_BUDGET = 140
 # 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
 # web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
 TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "web_extract": 26,
@@ -742,7 +742,7 @@ def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
     summary = "\n".join(
         f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n{result[:700]}"
         for name, args, result in tool_log)
-    summary = summary[:8000] or "(无检索结果)"
+    summary = summary[:5000] or "(无检索结果)"
     ucontent = _prompt_with_text(
         prompt,
         f"\n\n以下是已经完成的检索信息(仅供你作答参考, "
@@ -788,7 +788,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
     时间预算: deadline 前必须完成作答; 工具单次限时 + 预算将尽强制收尾
     保证在平台 180s 限时内提交答案(绝不空手超时)"""
     import config as _cfg
-    _cfg.update_config({"fetch_timeout": 14})  # 跑分限时环境: 抓取超时
+    _cfg.update_config({"fetch_timeout": 14, "fetch_max_chars": 12000})  # 跑分限时环境: 抓取超时/截断
 
     started = time.time()
     if deadline is None:
@@ -879,7 +879,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
             tool_log.append((name, args, result))
             messages.append({"role": "tool",
                              "tool_call_id": tc.get("id", ""),
-                             "content": result[:6000]})
+                             "content": result[:3500]})
         # 工具消息之后追加图片消息(OpenAI 协议: tool 消息须紧跟 assistant tool_calls)
         for parts in pending_images:
             messages.append({"role": "user", "content": parts})

@@ -19,7 +19,7 @@ import config
 
 _ENDPOINT = "https://api.tavily.com/extract"
 _MAX_URLS = 4
-_MAX_CHARS = 30000
+_MAX_CHARS = 16000
 
 
 def _edge_path() -> str:
