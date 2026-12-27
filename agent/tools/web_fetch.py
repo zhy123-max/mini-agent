@@ -69,9 +69,109 @@ def _mobile_retry(url: str, timeout, verify: bool = True):
     return None
 
 
+# 备用 UA: 有些站点对 Chrome UA 的脚本访问直接 403 (如 mod_security),
+# 换 Firefox UA 即可正常返回(实测 dove.cccbr.org.uk), 作为 403 时的第二尝试
+_FIREFOX_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"
+
+
+def _firefox_retry(url: str, timeout, verify: bool = True):
+    """用 Firefox UA 再试一次; 返回 Response 或 None"""
+    try:
+        r = requests.get(url, headers={"User-Agent": _FIREFOX_UA,
+                                       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                       "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                         timeout=_conn_timeout(timeout), verify=verify, stream=True)
+        if r.status_code < 400:
+            return r
+        r.close()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def _is_interstitial(html: str) -> bool:
+    """人机校验/等待中转页(不是正文): 需先访问站点首页拿到会话 cookie 再回来"""
+    h = (html or "")[:8000]
+    return ("Press button to continue" in h
+            or ('name="verified"' in h and "<form" in h)
+            or "checking your browser" in h.lower())
+
+
+def _session_fetch(url: str, timeout, verify: bool = True):
+    """先访问站点首页取会话 cookie, 再带 Referer 抓目标页(绕"点击继续"人机等待页);
+    返回 Response 或 None"""
+    p = urlparse(url)
+    root = f"{p.scheme}://{p.netloc}/"
+    hdr = {"User-Agent": _FIREFOX_UA,
+           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    s = requests.Session()
+    try:
+        s.get(root, headers=hdr, timeout=_conn_timeout(timeout), verify=verify)
+        r = s.get(url, headers={**hdr, "Referer": root},
+                  timeout=_conn_timeout(timeout), verify=verify)
+        if r.status_code < 400:
+            return r
+    except requests.RequestException:
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def _js_redirect_target(html: str, base_url: str) -> str:
+    """JS 跳转壳页(location.replace / redirects 映射表) -> 解析出真实目标 URL, 否则空串"""
+    if not html or len(html) > 6000:
+        return ""
+    m = (re.search(r'location\.replace\(\s*["\']([^"\']+)["\']', html)
+         or re.search(r'location\.href\s*=\s*["\']([^"\']+)["\']', html))
+    if m:
+        return urljoin(base_url, m.group(1).strip())
+    # 形如: var redirects = {"":"../../posts/xxx.html"}; ... location.replace(redirect)
+    m = re.search(r'\{\s*"":\s*"([^"]+)"', html)
+    if m and "location.replace" in html and "redirect" in html.lower():
+        return urljoin(base_url, m.group(1).strip())
+    return ""
+
+
+def _search_forms(soup: BeautifulSoup) -> str:
+    """提取页面里的站内搜索表单(GET), 供 Agent 发现站内检索入口"""
+    out = []
+    for fm in soup.find_all("form"):
+        method = (fm.get("method") or "get").lower()
+        action = (fm.get("action") or "").strip()
+        if method != "get" or not action or action.lower().startswith("javascript"):
+            continue
+        fields = []
+        for inp in fm.find_all(["input", "select"]):
+            t = (inp.get("type") or "text").lower()
+            name = (inp.get("name") or "").strip()
+            if not name or t in ("submit", "button", "image", "reset",
+                                 "checkbox", "radio", "hidden"):
+                continue
+            hint = (inp.get("placeholder") or inp.get("title")
+                    or inp.get("value") or "")
+            hint = re.sub(r"\s+", " ", str(hint)).strip()[:40]
+            fields.append(name + (f"({hint})" if hint else ""))
+        if fields:
+            out.append(f"[站内搜索表单] GET {action} 参数: {', '.join(fields[:4])}")
+        if len(out) >= 2:
+            break
+    return ("\n".join(out) + "\n") if out else ""
+
+
 def _clean(soup: BeautifulSoup) -> None:
-    """移除无关节点与 HTML 注释"""
+    """移除无关节点与 HTML 注释
+
+    注意: 有些站点把主内容(搜索结果/列表/表格)放在 <nav> 或 <form> 里
+    (如 dove.cccbr.org.uk 的 "List of towers" 结果页, 结果表格整个包在 form 内),
+    所以这类标签里若有表格或较长正文时保留不删。
+    """
     for tag in soup.find_all(_NOISE_TAGS):
+        if tag.name in ("nav", "form", "aside", "header", "footer"):
+            txt = tag.get_text(" ", strip=True)
+            if len(txt) >= 200 or tag.find("table"):
+                continue
         tag.decompose()
     for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
         c.extract()
@@ -80,6 +180,8 @@ def _clean(soup: BeautifulSoup) -> None:
 def _tag_to_md(tag: Tag, base_url: str) -> str:
     """把 DOM 片段递归转成 Markdown 文本"""
     name = tag.name.lower()
+    if name in ("select", "option", "optgroup", "datalist", "textarea"):
+        return ""      # 下拉选项(如地区筛选列表)全是噪音
     children = "".join(
         _tag_to_md(c, base_url) if isinstance(c, Tag) else str(c)
         for c in tag.children
@@ -104,7 +206,9 @@ def _tag_to_md(tag: Tag, base_url: str) -> str:
     if name == "img":
         alt = tag.get("alt", "image")
         src = urljoin(base_url, tag.get("src", ""))
-        return f"![{alt}]({src})" if src.startswith("http") else ""
+        if src.startswith("http") and src.rstrip("/") != base_url.rstrip("/"):
+            return f"![{alt}]({src})"
+        return ""
     if name in ("strong", "b"):
         return f"**{children}**" if children else ""
     if name in ("em", "i"):
@@ -114,8 +218,10 @@ def _tag_to_md(tag: Tag, base_url: str) -> str:
     if name == "pre":
         return f"\n```\n{children}\n```\n"
     if name in ("tr",):
+        # 单元格也走递归转换, 保留其中链接(如搜索结果表格里指向详情页的链接)
         cells = " | ".join(
-            (c.get_text(" ", strip=True) if isinstance(c, Tag) else str(c))
+            re.sub(r"\s+", " ", _tag_to_md(c, base_url)).strip()
+            if isinstance(c, Tag) else str(c).strip()
             for c in tag.children
         )
         return f"\n| {cells} |"
@@ -144,29 +250,132 @@ def _pdf_to_text(data: bytes) -> str:
 
 
 _WEIBO_MID_RE = re.compile(
-    r"(?:weibo\.com/\d+/|m\.weibo\.cn/status/|m\.weibo\.cn/statuses/show\?id=)"
-    r"([A-Za-z0-9]{16})")
+    r"(?:weibo\.com/(?:\d+/)?(?:detail|status(?:es)?)/(?:show\?id=)?"
+    r"|weibo\.com/\d+/"
+    r"|weibo\.com/statuses/show\?id="
+    r"|m\.weibo\.cn/(?:detail/|status/|statuses/show\?id=|\d+/)?)"
+    r"(\d{16,19})")
+_B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _bid_to_mid(bid: str) -> str:
+    """微博短链 bid(如 QrWzGiD7s) -> 数字 mid: 左起每 4 位 base62 -> 十进制,
+    其余分组补足 7 位(实测 weibo 前端算法)"""
+    idx = {c: i for i, c in enumerate(_B62)}
+    n = len(bid)
+    first = n % 4 or 4
+    groups = [bid[:first]] + [bid[i:i + 4] for i in range(first, n, 4)]
+    out = []
+    for gi, g in enumerate(groups):
+        num = 0
+        for ch in g:
+            if ch not in idx:
+                return ""
+            num = num * 62 + idx[ch]
+        s = str(num)
+        out.append(s if gi == 0 else s.zfill(7))
+    return "".join(out)
+
+
+def _weibo_post_mid(url: str) -> str:
+    """从微博帖子链接解析数字 mid(支持已含 mid 或 bid 形式)"""
+    m = _WEIBO_MID_RE.search(url or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"weibo\.com/\d+/([A-Za-z0-9]{8,12})(?:[/?#]|$)", url or "")
+    if not m:
+        m = re.search(r"m\.weibo\.cn/(?:detail/|status/|\d+/)?([A-Za-z0-9]{8,12})(?:[/?#]|$)",
+                      url or "")
+    if m:
+        mid = _bid_to_mid(m.group(1))
+        if mid and len(mid) >= 15:
+            return mid
+    return ""
 
 
 def _weibo_mirror(url: str) -> str:
-    """微博正文页(weibo.com/<uid>/<mid> 等)反爬到拿不到正文时, 返回同一微博的
-    新浪新闻公开转载页链接(正文 + 配图); 不是微博链接则返回空串"""
-    m = _WEIBO_MID_RE.search(url or "")
-    return f"https://www.sina.cn/news/detail/{m.group(1)}.html" if m else ""
+    """微博正文页反爬到拿不到正文时, 返回同一微博的新浪新闻公开转载页链接(正文 + 配图);
+    不是微博帖子链接则返回空串"""
+    mid = _weibo_post_mid(url)
+    return f"https://www.sina.cn/news/detail/{mid}.html" if mid else ""
 
 
-def fetch_markdown(url: str, max_chars: int | None = None) -> str:
-    """抓取 URL 并转为 Markdown 正文, 失败返回错误说明文本"""
+def _focus_clip(md: str, focus: str, budget: int) -> tuple[str, str]:
+    """长页面按 focus 关键词截取: 返回 (命中片段, 正文节选)
+
+    页面超过 max_chars 时不再只留开头(关键数字常在中后段), 而是:
+    按"命中的关键词个数"给段落打分, 优先保留多个词共同出现的段落,
+    并把最相关段落的上下文摘到最前面。
+    """
+    terms = []
+    for t in re.split(r"[\s,，;；、/|]+", (focus or "").strip()):
+        t = t.strip()
+        if len(t) >= 2 and t.lower() not in [x.lower() for x in terms]:
+            terms.append(t)
+    if not terms:
+        return "", md[:budget]
+    paras = re.split(r"\n\s*\n", md)
+    scored = []
+    for idx, p in enumerate(paras):
+        pl = p.lower()
+        hits = [t for t in terms if t.lower() in pl]
+        if hits:
+            scored.append((len(hits), len(p), idx, p))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    excerpt = ""
+    if scored:
+        top = [x for x in scored if x[0] == scored[0][0]][:2]
+        parts = []
+        for _, _, _, p in top:
+            pl = p.lower()
+            pos = min(pl.find(t.lower()) for t in terms if t.lower() in pl)
+            a, b = max(0, pos - 120), min(len(p), pos + 280)
+            parts.append(p[a:b].strip())
+        excerpt = "\n...\n".join(parts)[:1500]
+    head_part = md[: int(budget * 0.25)]
+    room = budget - len(head_part) - len(excerpt) - 220
+    picked, used = [], 0
+    for hits, ln, idx, p in scored:
+        if used + len(p) <= room:
+            picked.append((idx, p))
+            used += len(p) + 2
+    picked.sort()
+    body = head_part
+    if picked:
+        body += (f"\n\n...[省略已截取的部分; 以下为包含关键词 '"
+                 f"{focus.strip()[:24]}' 的段落]...\n\n"
+                 + "\n\n".join(p for _, p in picked))
+    return excerpt, body
+
+
+def fetch_markdown(url: str, max_chars: int | None = None, _depth: int = 0,
+                   focus: str = "") -> str:
+    """抓取 URL 并转为 Markdown 正文, 失败返回错误说明文本
+
+    focus: 可选关键词(页面过长时优先保留包含它的段落并摘出命中片段)
+    """
     max_chars = max_chars or config.get("fetch_max_chars")
     if not re.match(r"^https?://", url):
         return f"错误: 仅支持 http/https 链接, 收到的是 {url!r}"
+    # 微博帖子页: 直连必被访客/登录系统拦截, 直接改读同一微博的新浪公开转载页(正文+配图)
+    if _depth < 2:
+        _h = urlparse(url).netloc.lower()
+        if _h.endswith("weibo.com") or _h.endswith("weibo.cn"):
+            mir = _weibo_mirror(url)
+            if mir and mir != url:
+                alt = fetch_markdown(mir, max_chars=max_chars, _depth=_depth + 1, focus=focus)
+                if not alt.startswith(("抓取失败", "抓取成功但")):
+                    return ("[镜像页] 原微博页需登录, 以下为同一微博的新浪转载页(正文与配图):\n"
+                            + alt)
+                return ("抓取失败: 微博帖子需登录且新浪转载页未取到内容"
+                        f"({alt[:120]})")
 
     fetch_kwargs = {"headers": {"User-Agent": config.get("user_agent"),
                                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
                     "timeout": _conn_timeout(config.get("fetch_timeout")),
                     "stream": True}
     host = urlparse(url).netloc.lower()
-    if _FAIL_HOSTS.get(host, 0) >= 2:
+    if _FAIL_HOSTS.get(host, 0) >= 3:
         return (f"抓取失败: 站点 {host} 本次已多次超时/被拒, 已跳过(请改用其他信息源)")
     resp = None
     if host in _MOBILE_HOSTS:
@@ -187,14 +396,24 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
             return f"抓取失败: SSL"
         except requests.exceptions.HTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", 0)
-            if code in (401, 403):     # 桌面 UA 被拒 -> 移动 UA 兜底(公开 JSON 接口常可通)
-                _MOBILE_HOSTS.add(host)
-                r2 = _mobile_retry(url, config.get("fetch_timeout"), verify)
+            if code in (401, 403, 429):
+                # mod_security 类站点对 Chrome UA 直接 403(如 dove.cccbr.org.uk), 换 Firefox UA 常可通;
+                # 带 cookie 校验的站点(如搜索页需先访问首页)再走一遍会话流程, 最后用移动 UA 兜底
+                r2 = _firefox_retry(url, config.get("fetch_timeout"), verify)
+                if r2 is None:
+                    r2 = _session_fetch(url, config.get("fetch_timeout"), verify)
+                if r2 is None:
+                    _MOBILE_HOSTS.add(host)
+                    r2 = _mobile_retry(url, config.get("fetch_timeout"), verify)
                 if r2 is not None:
                     resp = r2
                     break
-                # 单个 URL 403 不代表整站不可抓(可能只是该页), 计一次; 多次失败才熔断
-                _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 1
+                if code in (401, 403):
+                    # 单个 URL 403 不代表整站不可抓(可能只是该页), 计一次; 多次失败才熔断
+                    _FAIL_HOSTS[host] = _FAIL_HOSTS.get(host, 0) + 1
+                    return (f"抓取失败: {e}（该链接可能不存在或被拒; 很多站点只放行站内链接: "
+                            "请先 web_fetch 该站首页, 再按页面里的导航链接或"
+                            "[站内搜索表单]进入, 不要猜测 URL 路径/参数）")
             return f"抓取失败: {e}"
         except requests.RequestException as e:
             # 桌面 UA 超时/连接被断(如微博): 也试一次移动 UA(部分站点只对移动端放行)
@@ -236,39 +455,88 @@ def fetch_markdown(url: str, max_chars: int | None = None) -> str:
     # 编码处理: 优先响应头 charset, 其次自动探测
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
         resp.encoding = resp.apparent_encoding or "utf-8"
+    html_text = resp.text
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    if "Sina Visitor System" in html_text[:4000] or "visitor.passport.weibo" in (resp.url or ""):
+        # 跳转后的最终地址可能是微博帖子(如 so.com/link -> weibo.com/<uid>/detail/<mid>)
+        if _depth < 2:
+            mir = _weibo_mirror(resp.url or "") or _weibo_mirror(url)
+            if mir and mir != url:
+                alt = fetch_markdown(mir, max_chars=max_chars, _depth=_depth + 1, focus=focus)
+                if not alt.startswith(("抓取失败", "抓取成功但")):
+                    return ("[镜像页] 原微博页需登录, 以下为同一微博的新浪转载页(正文与配图):\n"
+                            + alt)
+        return ("抓取失败: 页面需要登录(新浪访客系统拦截); 若要读取微博正文, "
+                "请使用具体帖子链接(形如 https://m.weibo.cn/<uid>/<bid> 或 "
+                "https://weibo.com/detail/<数字mid>), 系统会自动转用公开转载页")
+
+    # 人机等待页("Press button to continue") -> 先访问站点首页取会话 cookie 再抓一次;
+    # JS 跳转壳页(老旧博客链接只剩 location.replace) -> 跟随真实目标 URL 重抓(最多 2 层)
+    if _depth < 2 and ("html" in ctype or "html" in html_text[:1500].lower()):
+        if _is_interstitial(html_text):
+            r2 = _session_fetch(url, config.get("fetch_timeout"), verify=True)
+            if r2 is not None:
+                if not r2.encoding or r2.encoding.lower() == "iso-8859-1":
+                    r2.encoding = r2.apparent_encoding or "utf-8"
+                if not _is_interstitial(r2.text):
+                    html_text = r2.text
+        tgt = _js_redirect_target(html_text, url)
+        if tgt and tgt != url:
+            alt = fetch_markdown(tgt, max_chars=max_chars, _depth=_depth + 1, focus=focus)
+            if not alt.startswith("抓取失败"):
+                return alt
+
+    soup = BeautifulSoup(html_text, "html.parser")
     title = (soup.title.get_text(strip=True) if soup.title else "")[:100]
+    forms_note = _search_forms(soup)
     _clean(soup)
 
     # 正文优先取 article/main, 否则退回 body
     root = soup.find("article") or soup.find("main") or soup.body or soup
     md = _tag_to_md(root, url)
 
-    # 压缩多余空行
+    # 压缩多余空行; 去掉零宽字符(Word 导出的网页常把"2017年6月30日"拆成带 \u200b 的碎片)
+    md = (md.replace("\u200b", "").replace("\u200c", "")
+          .replace("\u200d", "").replace("\ufeff", ""))
+    # Word 导出网页常把每个字单独包 <strong>, 产生 "**2017****年****6****月**" 这种碎片: 合并
+    md = re.sub(r"\*\*+\s*\*\*+", "", md)
     md = re.sub(r"\n{3,}", "\n\n", md).strip()
     if not md:
-        # 微博正文页只吐 JS 壳: 改抓同一微博的新浪转载页(正文+榜单配图)
-        mir = _weibo_mirror(url)
+        # 微博正文页只吐 JS 壳/访客页(含跳转后的最终地址): 改抓同一微博的新浪转载页
+        mir = _weibo_mirror(resp.url or url) or _weibo_mirror(url)
         if mir and mir != url:
-            alt = fetch_markdown(mir, max_chars=max_chars)
-            if alt.startswith("标题"):
+            alt = fetch_markdown(mir, max_chars=max_chars, _depth=_depth + 1, focus=focus)
+            if not alt.startswith(("抓取失败", "抓取成功但")):
                 return ("[镜像页] 原微博页未能提取正文, 以下为同一微博的新浪转载页:\n"
                         + alt)
         return f"抓取成功但未提取到正文: {url}"
     _OK_HOSTS.add(host)
+    _FAIL_HOSTS.pop(host, None)
 
     head = f"标题: {title}\nURL: {url}\n\n" if title else ""
+    if forms_note:
+        head += (forms_note + "若需在该站内查找页面, 可直接用 web_fetch 打开上述搜索地址"
+                 "并带上关键词参数。\n\n")
     # 页面中的图片链接(截图/图表/信息图)放在最前, 防止正文很长被截断后看不到;
     # 提示可用 view_image 直接看图
     imgs = re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", md)
-    imgs = list(dict.fromkeys(imgs))[:24]
+    imgs = [x for x in imgs if not re.search(r"\.(?:html?|php|aspx?)$", x.split("?")[0], re.I)]
+    imgs = [x for x in dict.fromkeys(imgs) if x.rstrip("/") != url.rstrip("/")][:24]
     if imgs:
         head += ("[页面图片链接] 若正文信息不足, 可用 view_image 查看以下图片:\n"
                  + "\n".join(imgs) + "\n\n")
+    if len(md) <= max_chars:
+        return head + md
+    if focus.strip():
+        excerpt, body = _focus_clip(md, focus, max_chars)
+        if excerpt:
+            head += (f"[按关键词 '{focus.strip()[:40]}' 摘出的命中片段]\n"
+                     + excerpt + "\n\n[正文节选]\n")
+        full = head + body
+        full += (f"\n\n...(原文 {len(md)} 字符, 已按关键词截取; 若仍未找到可换 focus 词重读)")
+        return full
     full = head + md[: max_chars]
-    if len(md) > max_chars:
-        full += f"\n\n...(正文已截断, 原文 {len(md)} 字符, 展示前 {max_chars} 字符)"
+    full += f"\n\n...(正文已截断, 原文 {len(md)} 字符, 展示前 {max_chars} 字符)"
     return full
 
 

@@ -45,11 +45,15 @@ TOOLS_SCHEMA = [
             "description": (
                 "直接抓取指定 URL 的网页正文(HTML 转 Markdown), 也会列出页面图片链接。"
                 "用于打开搜索结果, 核对原文细节。"
+                "页面很长时(超过上限被截断)可传 focus: 优先保留包含这些词的段落, "
+                "并在开头摘出命中片段, 适合在长文/报告里找具体数字或字段。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "要抓取的完整 http(s) 链接"},
+                    "focus": {"type": "string",
+                              "description": "可选: 想在页面里找的关键词/短语(空格分隔多个), 长页面按它截取"},
                 },
                 "required": ["url"],
             },

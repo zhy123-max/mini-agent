@@ -268,59 +268,107 @@ def _baidu_gate_cooldown(sec: int = 150):
         pass
 
 
-def _search_baidu(query: str, top_k: int, sess=None) -> list[dict]:
-    """后端: 百度搜索 (爬取 www.baidu.com/s 结果页)
+def _parse_baidu_results(html: str, top_k: int) -> list[dict]:
+    """解析百度结果页(桌面/移动通用 c-result 结构)
 
-    国内网络最稳的免密钥后端: 中文查询命中率高, 覆盖新闻/百科/知乎/博客。
-    真实 URL 在结果块的 mu 属性里; 失效时退回 a[href] (百度跳转链接, 可被 fetch 跟随)。
-    触发验证码时进入冷却期 (见 _baidu_gate_cooldown), 避免继续撞墙。
+    标题在 h3; 真实 URL 在结果块 data-log JSON 的 mu 字段(或第一个外链 a[href]);
+    摘要取结果块去掉标题后的文本。
     """
-    if not _baidu_gate_allow():
+    import json as _json
+    soup = BeautifulSoup(html, "html.parser")
+    out, seen = [], set()
+    blocks = soup.select("div.c-result.result, div.result.c-container, "
+                         "div.result-op.c-container")
+    for b in blocks:
+        h3 = b.find("h3")
+        if not h3:
+            continue
+        title = re.sub(r"\s+", " ", h3.get_text(" ", strip=True)).strip()
+        if not title:
+            continue
+        link = ""
+        raw_log = b.get("data-log") or ""
+        if raw_log:
+            try:
+                mu = (_json.loads(raw_log) or {}).get("mu") or ""
+                if isinstance(mu, str) and mu.startswith("http"):
+                    link = mu
+            except Exception:
+                link = ""
+        if not link:
+            for a in b.find_all("a", href=True):
+                h = a["href"]
+                if h.startswith("http") and "baidu.com" not in urlparse(h).netloc:
+                    link = h
+                    break
+                mu = a.get("data-url") or ""
+                if mu.startswith("http") and "baidu.com" not in urlparse(mu).netloc:
+                    link = mu
+                    break
+        if not link.startswith("http"):
+            continue
+        if "ikan.baidu.com" in link or "baidu.com/from=" in link:
+            continue
+        sn = (b.select_one(".c-abstract") or b.select_one("[class*='summary-text']")
+              or b.select_one("[class*='content-right']") or h3.parent)
+        snip = _clean_snippet(sn.get_text(" ", strip=True)) if sn else ""
+        if title and snip.startswith(title):
+            snip = snip[len(title):].strip()
+        snip = re.sub(r"\s+", " ", snip).strip()[:300]
+        key = _normalize_url(link)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"title": title, "url": link, "snippet": snip,
+                    "backend": "baidu"})
+        if len(out) >= top_k:
+            break
+    return out
+
+
+_ANDROID_UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+
+
+def _search_baidu(query: str, top_k: int, sess=None) -> list[dict]:
+    """后端: 百度搜索 (爬取百度结果页, 使用 Android 手机 UA)
+
+    国内网络最稳的免密钥后端: 中文查询命中率高, 覆盖新闻/百科/知乎/微博/博客。
+    实测: 桌面 Chrome/Firefox UA 会被跳到 ds_svcp 静态壳页(0 结果);
+    Android 手机 UA 返回完整结果页(含 data-log.mu 真实 URL)。
+    PC 端被验证码拦截时再试 m.baidu.com 移动端; 仍不行则进入冷却期。
+    """
+    import time as _t
+    if not _baidu_gate_allow(3.0):
         return []
     s = sess or requests
-    hdr = {"User-Agent": _HEADERS.get("User-Agent", ""),
+    hdr = {"User-Agent": _ANDROID_UA,
            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
-    try:
-        resp = s.get("https://www.baidu.com/s",
-                     params={"wd": query, "rn": str(max(int(top_k), 10))},
-                     headers=hdr, timeout=config.get("fetch_timeout"))
-        html = resp.text if resp.status_code == 200 else ""
-        if ("wappass" in (resp.url or "") or "安全验证" in html[:4000]
-                or len(html) < 15000):
-            _baidu_gate_cooldown()
-            return []
-        soup = BeautifulSoup(html, "html.parser")
-        out, seen = [], set()
-        blocks = soup.select("div.result.c-container, div.result-op.c-container")
-        for b in blocks:
-            a = b.select_one("h3 a")
-            if not a:
-                continue
-            title = a.get_text(" ", strip=True)
-            mu = (b.get("mu") or "").strip()
-            link = mu if mu.startswith("http") and "baidu.com" not in (urlparse(mu).netloc or "") \
-                else (a.get("href") or "")
-            if not link.startswith("http"):
-                continue
-            sn = (b.select_one(".summary-text_15QGa")
-                  or b.select_one("[class*='summary-text']")
-                  or b.select_one(".c-abstract")
-                  or b.select_one(".cos-line-clamp-2")
-                  or b.select_one(".cos-line-clamp-3"))
-            snip = _clean_snippet(sn.get_text(" ", strip=True)) if sn else ""
-            title = re.sub(r"\s+", " ", title).strip()
-            key = _normalize_url(link)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append({"title": title, "url": link, "snippet": snip[:300],
-                        "backend": "baidu"})
-            if len(out) >= top_k:
-                break
-        return out
-    except Exception:
-        return []
+    endpoints = [("https://www.baidu.com/s",
+                  {"wd": query, "ie": "utf-8", "rn": str(max(int(top_k), 10))}),
+                 ("https://m.baidu.com/s", {"word": query, "ie": "utf-8"})]
+    blocked = False
+    for i, (url, params) in enumerate(endpoints):
+        try:
+            resp = s.get(url, params=params, headers=hdr,
+                         timeout=config.get("fetch_timeout"))
+        except Exception:
+            resp = None
+        html = resp.text if (resp is not None and resp.status_code == 200) else ""
+        bad = (resp is None or not html
+               or "wappass" in (resp.url or "") or "tuxing_v2" in (resp.url or "")
+               or "安全验证" in html[:4000] or len(html) < 15000)
+        if bad:
+            blocked = True
+            if i == 0:
+                _t.sleep(1.2)
+            continue
+        out = _parse_baidu_results(html, top_k)
+        if out:
+            return out
+    _baidu_gate_cooldown(100 if blocked else 45)
+    return []
 
 
 _TAVILY_SESS = None
@@ -606,6 +654,7 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
     deadline = time.time() + 10
     fast_exit = time.time() + 4
     tavily_wait = time.time() + 7
+    baidu_wait = time.time() + 7
     pending = set(futs)
     units_cache = {}
     scored = []          # (覆盖率, 后端名, 结果列表)
@@ -623,14 +672,18 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
                 continue
             units = units_cache.setdefault(q, _query_units(q))
             cov = _coverage(r, units)
-            scored.append((cov, label.split("@")[0], r))
-            if cov >= _GATE_MIN:
-                good.add(label.split("@")[0])
+            bname = label.split("@")[0]
+            scored.append((cov, bname, r))
+            if cov >= _GATE_MIN or (bname == "baidu" and len(r) >= 2 and cov >= 0.15):
+                good.add(bname)
         # 已有达标后端(或已收到多路结果)且过了 4s: 提前返回
-        # (Tavily 还在跑时多等一会儿: 它的结果质量最高, 通常 1~2.5s 就回)
+        # (Tavily/百度还在跑时多等一会儿: 它们的结果质量最高;
+        #  百度受跨进程节流 sleep 影响, 常在 4s 后才返回)
         if (good or len(scored) >= 2) and time.time() > fast_exit:
             tav_pending = any(futs[f][0].split("@")[0] == "tavily" for f in pending)
-            if not tav_pending or time.time() > tavily_wait:
+            bd_pending = any(futs[f][0].split("@")[0] == "baidu" for f in pending)
+            if ((not tav_pending or time.time() > tavily_wait)
+                    and (not bd_pending or time.time() > baidu_wait)):
                 break
     pool.shutdown(wait=False, cancel_futures=True)
 
@@ -641,7 +694,9 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
         keep_min = max(_GATE_MIN, best * 0.55)
         kept = {}
         for cov, name, r in scored:
-            if cov >= keep_min and len(r) > len(kept.get(name, [])):
+            # 百度结果按实测最稳定可靠, 不因词面覆盖率偏低被误杀(至少 2 条即保留)
+            trust = (name == "baidu" and len(r) >= 2 and cov >= 0.15)
+            if (cov >= keep_min or trust) and len(r) > len(kept.get(name, [])):
                 kept[name] = r
         if not kept and best >= 0.14:
             cov, name, r = max(scored, key=lambda x: x[0])
@@ -661,7 +716,10 @@ def web_search(query: str, top_k: int | None = None) -> str:
     fused = web_search_items(query, top_k)
 
     if not fused:
-        return f"搜索 [{query}] 无结果 (所有后端均失败)"
+        return (f"搜索 [{query}] 无结果 (所有后端均失败或被判为答非所问)\n"
+                "(提示: 换更简短的关键词再搜; 若知道目标机构/网站的域名, 直接 "
+                "web_fetch 打开它的首页 —— 输出开头会列出站内搜索表单与参数, "
+                "可据此构造站内搜索 URL; 也可用 site:域名 限定搜索)")
 
     used = fused[0].get("_backends_used", [])
     lines = [f"搜索 [{query}] 共 {len(fused)} 条 (后端融合: {', '.join(used)})"]
@@ -675,7 +733,8 @@ def web_search(query: str, top_k: int | None = None) -> str:
         if cov < 0.3 and len(fused) <= 8:
             lines.append("(提示: 以上结果与查询的匹配度偏低, 若没有直接相关的条目, "
                          "建议换更具体的关键词(去掉过泛的词/换同义表述)再搜一次, "
-                         "或直接读取其中看起来最相关的链接)" )
+                         "或直接读取其中看起来最相关的链接; 若知道目标机构/网站的域名, "
+                         "可直接 web_fetch 打开官网首页, 输出开头会列出站内搜索表单)")
     except Exception:
         pass
     return "\n".join(lines)

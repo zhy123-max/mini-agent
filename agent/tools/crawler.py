@@ -14,7 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 import config
-from agent.tools.web_fetch import _clean
+from agent.tools.web_fetch import _clean, _firefox_retry
 
 _SKIP_EXT = re.compile(
     r"\.(jpg|jpeg|png|gif|webp|svg|css|js|json|xml|zip|rar|pdf|docx?|xlsx?|pptx?|mp[34]|avi|woff2?)$",
@@ -29,21 +29,35 @@ def _same_domain(url: str, base_host: str) -> bool:
         return False
 
 
-def _fetch_page(url: str) -> tuple[str, str, list[str]]:
-    """抓单页, 返回 (url, title, 站内链接列表); 失败返回空标题"""
+def _get(url: str):
+    """抓取单页: 默认 UA 失败/被 403 拦截时换 Firefox UA 再试一次; 失败返回 None"""
     try:
         resp = requests.get(
             url,
             headers={"User-Agent": config.get("user_agent")},
             timeout=config.get("fetch_timeout"),
         )
-        resp.raise_for_status()
+        if resp.status_code < 400:
+            return resp
+        resp.close()
+    except Exception:
+        pass
+    return _firefox_retry(url, config.get("fetch_timeout"))
+
+
+def _fetch_page(url: str) -> tuple[str, str, list[str], str]:
+    """抓单页一次, 返回 (url, title, 站内链接列表, 正文摘要行); 失败时标题为空"""
+    resp = _get(url)
+    if resp is None:
+        return url, "", [], f"- (抓取失败) {url}\n  403/请求失败"
+    try:
         if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
             resp.encoding = resp.apparent_encoding or "utf-8"
+        html = resp.text
     except Exception:
-        return url, "", []
+        return url, "", [], f"- (抓取失败) {url}\n  读取响应失败"
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     title = (soup.title.get_text(strip=True) if soup.title else "")[:80]
     links = []
     for a in soup.find_all("a", href=True):
@@ -51,31 +65,19 @@ def _fetch_page(url: str) -> tuple[str, str, list[str]]:
         absolute, _ = urldefrag(absolute)  # 去掉 #fragment
         if absolute.startswith("http"):
             links.append(absolute)
-    return url, title, links
+    _clean(soup)
+    text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:200]
+    summary = f"- [{title or '(无标题)'}] {url}\n  {text}"
+    return url, title, links, summary
 
 
 def _page_summary(url: str) -> str:
     """抓取一页并输出 标题/URL/正文前 200 字符"""
-    md = _light_text(url)
-    return md
+    return _light_text(url)
 
 
 def _light_text(url: str) -> str:
-    try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": config.get("user_agent")},
-            timeout=config.get("fetch_timeout"),
-        )
-        if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
-            resp.encoding = resp.apparent_encoding or "utf-8"
-        soup = BeautifulSoup(resp.text, "html.parser")
-        title = (soup.title.get_text(strip=True) if soup.title else "")[:80]
-        _clean(soup)
-        text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:200]
-        return f"- [{title or '(无标题)'}] {url}\n  {text}"
-    except Exception as e:
-        return f"- (抓取失败) {url}\n  {e}"
+    return _fetch_page(url)[3]
 
 
 def _load_robots(start_url: str, parsed) -> RobotFileParser:
@@ -118,8 +120,8 @@ def crawl_site(start_url: str, max_pages: int | None = None,
             results.append(f"- (robots.txt 禁止) {url}")
             continue
 
-        _, title, links = _fetch_page(url)
-        results.append(_light_text(url))
+        _, title, links, summary = _fetch_page(url)
+        results.append(summary)
         fetched += 1
 
         if depth >= max_depth:

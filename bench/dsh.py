@@ -55,7 +55,9 @@ BENCH_BUDGET = 140
 # 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
 # web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
 TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "web_extract": 26,
-               "crawl_list": 26, "crawl_site": 26, "chart_read": 20}
+               "crawl_list": 24, "crawl_site": 20, "chart_read": 20}
+# 最近一轮 agent_loop 的工具调用记录(供兜底重答时复用已收集的检索信息)
+_LAST_TOOL_LOG = []
 
 
 def _load_profile():
@@ -65,11 +67,18 @@ def _load_profile():
     cands = []
     try:
         if getattr(sys, "frozen", False):
-            cands.append(Path(sys.executable).resolve().parent / "train_profile.json")
+            exe_dir = Path(sys.executable).resolve().parent
+            cands.append(exe_dir / "train_profile.json")
+            cands.append(exe_dir / "bench" / "train_profile.json")
+        # 打包时 --add-data 把 train_profile.json 放进 _MEIPASS, __file__ 在 _MEIPASS 内
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            cands.append(Path(meipass) / "train_profile.json")
     except Exception:
         pass
     cands.append(Path(__file__).resolve().parent / "train_profile.json")
     cands.append(Path.cwd() / "train_profile.json")
+    cands.append(Path.cwd() / "bench" / "train_profile.json")
     for p in cands:
         try:
             prof = json.loads(p.read_text(encoding="utf-8"))
@@ -88,9 +97,12 @@ BENCH_SYSTEM = (
     "你是联网调研 Agent, 通过工具检索并核实信息后作答。\n"
     "工作流:\n"
     "1. 先读懂题目: 明确要交出的具体值(名称/数字/日期/编号/比例)以及判定口径。\n"
-    "2. 检索定位: 用 web_search 找到最可能包含答案的页面, 一手来源优先。\n"
+    "2. 检索定位: 用 web_search 找到最可能包含答案的页面, 一手来源优先; "
+    "搜索结果不相关或被限流时, 可直接抓取该机构/站点官网首页(web_fetch), "
+    "利用页面里的站内搜索表单或导航链接继续查找, 或用 site:域名 限定搜索。\n"
     "3. 读取核实: 用 web_fetch 打开页面读原文; 抓取失败、正文为空/只有脚本壳或明显残缺时, "
-    "改用 web_extract(云阅读服务)再读一次。页面里的图表/截图用 view_image 查看, "
+    "改用 web_extract(云阅读服务)再读一次。页面很长(返回末尾提示已截断)时, 带上 web_fetch 的 "
+    "focus 参数(想找的数字/字段/术语)再读一次, 它会摘出命中片段。页面里的图表/截图用 view_image 查看, "
     "细节看不清时用 view_image 的 region 参数裁剪放大再看; 折线图需要精确比较两条曲线时, "
     "用 chart_read 得到像素级逐点比较表。\n"
     "4. 交叉验证: 关键数值尽量得到原文或第二个来源佐证; 冲突时按题目口径取舍。\n"
@@ -98,10 +110,17 @@ BENCH_SYSTEM = (
     "工具与技能:\n"
     "- 遇到特定类型的任务(图表读数、列表统计、人物/账号主页字段、论文信息、视频频道统计、"
     f"多来源核实)且不确定稳妥做法时, 先调用 read_skill 读取对应手册({_SKILL_LIST})再动手。\n"
-    "- 时间有限: 通常 1~2 次搜索加 1~3 次读取足够; 同一来源失败不要反复重试, 换来源或换工具。\n"
+    "- 时间有限: 通常 1~2 次搜索加 1~3 次读取足够; 同一来源失败不要反复重试, 换来源或换工具。"
+    "已读过的页面不要用 # 锚点或猜测参数重复打开; 页面里的表格/更新日志/链接通常已在返回正文中, "
+    "仔细读完再决定下一步。"
+    "工具已给出明确的读数/字段/原文时直接作答, 不要为了保险反复核对同一张图或同一页面。\n"
+    "- 只输出面向用户的最终答案: 不要在无工具调用的回复里写'我再放大看看''让我再核对'"
+    "这类过程承诺; 若仍需继续操作, 必须同时发出对应的工具调用。\n"
     "- 部分站点不可达是常态, 不要因此放弃, 更不要把报错信息当成答案。\n"
     "硬性约束:\n"
-    "- 不编造; 确实查不到时给出最接近的可查证信息并注明不确定。\n"
+    "- 不编造; 确实查不到时给出最接近的可查证信息并注明不确定; 但不要把「无法确定/未能查到」"
+    "当作最终答案 —— 只要已检索到的页面里有人名/数字/日期/字段与题目描述吻合, 就应据此作答, "
+    "不必等第二个来源。\n"
     "- 最终回答里不要出现工具名、JSON 参数、搜索词堆叠或思考过程; 不要用表格。\n"
     "- 题目问'涉及什么领域/专业/类别'时, 答案直接写出连续、具体的类别短语(领域词+方向词连写, 4~8 字, "
     "如 桥梁工程/临床医学/金融科技), 不要写成'属于 XX 领域''XX 领域(具体方向为…)'这种从属解释, "
@@ -735,14 +754,27 @@ def _auto_page_image(result: str) -> str:
     return imgs[0]
 
 
+def _clip_tool_result(s, limit: int = 7000) -> str:
+    """把工具返回截到模型上下文可承受的长度: 保留开头 + 结尾(表格/更新日志常在页尾)"""
+    s = s or ""
+    if len(s) <= limit:
+        return s
+    head = int(limit * 0.72)
+    tail = max(limit - head - 80, 200)
+    omitted = len(s) - head - tail
+    return (s[:head] + f"\n\n...(中间省略 {omitted} 字符, 结果过长; 若所需字段在省略段, "
+            "请用更精确的链接/参数重新读取该页)...\n\n" + s[-tail:])
+
+
 def force_final_answer(baseurl, key, prompt, tool_log, trace, deadline=None,
                        images=None):
     """用全新的干净上下文 + 已收集的检索信息, 强制模型直接给最终答案
     images: 本轮 view_image 已加载的图片 parts, 收尾时一并给模型看"""
     summary = "\n".join(
-        f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n{result[:700]}"
+        f"[{name}] {json.dumps(args, ensure_ascii=False)[:150]}\n"
+        f"{_clip_tool_result(result, 2400)}"
         for name, args, result in tool_log)
-    summary = summary[:5000] or "(无检索结果)"
+    summary = summary[-9000:] or "(无检索结果)"
     ucontent = _prompt_with_text(
         prompt,
         f"\n\n以下是已经完成的检索信息(仅供你作答参考, "
@@ -787,6 +819,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
     """function-calling 主循环; 返回最终回答文本
     时间预算: deadline 前必须完成作答; 工具单次限时 + 预算将尽强制收尾
     保证在平台 180s 限时内提交答案(绝不空手超时)"""
+    global _LAST_TOOL_LOG
     import config as _cfg
     _cfg.update_config({"fetch_timeout": 14, "fetch_max_chars": 12000})  # 跑分限时环境: 抓取超时/截断
 
@@ -798,6 +831,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                 {"role": "user", "content": user_content(prompt)}]
     trace.user(prompt)
     tool_log = []  # (name, args, result) —— 供强制收尾使用
+    _LAST_TOOL_LOG = tool_log
 
     final = ""
     view_images = []  # 本轮已加载的 view_image 图片 parts(收尾时仍可看图)
@@ -879,7 +913,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
             tool_log.append((name, args, result))
             messages.append({"role": "tool",
                              "tool_call_id": tc.get("id", ""),
-                             "content": result[:3500]})
+                             "content": _clip_tool_result(result)})
         # 工具消息之后追加图片消息(OpenAI 协议: tool 消息须紧跟 assistant tool_calls)
         for parts in pending_images:
             messages.append({"role": "user", "content": parts})
@@ -1055,6 +1089,25 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
             r"核实|确认|分析|比对|搜集|调用)",
             t) and not re.search(
             r"(是|为|共|有|结果|答案|日期|年|月|日|号|%|\d{2,})", t):
+        return True
+    # 4c) 过程承诺句收尾: "…我再放大前10个epoch区域核对像素级结论。" 实际没有给出答案
+    if len(t) <= 400:
+        last = ""
+        for seg in re.split(r"[。！？!?\n]+", t):
+            if seg.strip():
+                last = seg.strip()
+        if last and len(last) <= 50 and re.match(
+                r"^(那么|现在|接下来|下面|首先|然后|让我|我来|我|我们)?\s*"
+                r"(再|先|先来|进一步|继续|马上|立刻)?\s*"
+                r"(放大|核对|确认|比对|检查|查看|看一下|查一下|读取|分析|"
+                r"搜索|检索|验证|看看|打开|抓取)", last) and not re.search(
+                r"(答案|结论|结果)(是|为|:|：)|[=→]", last):
+            return True
+    # 4d) 转述/朗读页面而不是作答: "有趣的是，这个页面似乎提到：…"
+    head = t[:40]
+    if re.match(r"^(有趣的是|有意思的是|令人惊讶的是)", head) or re.search(
+            r"(这个页面|该页面|页面上|从页面|根据页面|从文中|文中|原文|检索结果|"
+            r"搜索结果|材料中|结果中)[^。]{0,8}(似乎|好像|提到|写着|显示|表明)", head):
         return True
     # 5) 把搜索词+搜索链接当成答案(如 '"人名" 知乎 大V https://www.so.com/s?q=...')
     if re.search(r"https?://\S*(so\.com/s\?|bing\.com/search\?|baidu\.com/s\?|"
@@ -1410,8 +1463,8 @@ def main():
         if _looks_like_garbage_answer(final, prompt):
             trace.assistant("[garbage_guard2] 最终回答无效, 强制收尾重答")
             try:
-                final = force_final_answer(baseurl, key, prompt, [], trace,
-                                           deadline=deadline)
+                final = force_final_answer(baseurl, key, prompt, _LAST_TOOL_LOG,
+                                           trace, deadline=deadline)
             except Exception as e:
                 trace.assistant(f"[garbage_guard2] 强制收尾失败: {e}")
             if not final or _looks_like_garbage_answer(final, prompt):
