@@ -26,7 +26,7 @@ DEFAULTS = {
     "max_history": 20,            # 保留的最大对话轮数(防爆上下文)
 
     # 搜索/抓取相关
-    "search_backends": ["tavily", "bing_html", "so360"],  # 融合的后端列表 (ddgs/ddg_html 国内不可达, 保留在 _BACKENDS 供有外网的环境启用)
+    "search_backends": ["tavily", "baidu", "bing_html", "so360"],  # 融合的后端列表 (ddgs/ddg_html 国内不可达, 保留在 _BACKENDS 供有外网的环境启用)
     "tavily_api_key": "",         # Tavily 搜索 API Key(也可用环境变量 TAVILY_API_KEY), 为空时自动跳过该后端
     "tavily_search_depth": "basic",  # Tavily 检索深度: basic(快) / advanced(深, 更慢)
     "search_top_k": 6,            # 每个后端取前 k 条

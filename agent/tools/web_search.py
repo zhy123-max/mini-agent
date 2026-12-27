@@ -1,16 +1,20 @@
 # -*- coding: utf-8 -*-
 """多后端搜索融合模块 (本项目的核心亮点之一)
 
-内置三个搜索后端:
-  1. ddgs      —— DuckDuckGo 官方库(轻量 API 方式)
-  2. ddg_html  —— 直接爬取 html.duckduckgo.com/html/ 的搜索结果页(纯爬虫实现)
-  3. bing_html —— 直接爬取 Bing 搜索结果页(纯爬虫实现)
+内置多个搜索后端 (按当前网络实测可用性取舍):
+  1. tavily    —— Tavily 官方搜索 API (质量最高, 需 key, 额度用尽后进程内自动跳过)
+  2. baidu     —— 爬取 www.baidu.com/s 结果页 (中文查询最稳, 带跨进程节流防验证码)
+  3. bing_html —— 爬取 Bing 搜索结果页 (纯爬虫实现; 被限流时只按首词返回词典条目)
+  4. so360     —— 爬取 360 搜索结果页 (PC 被拦截时自动切移动端 m.so.com)
+  5. ddgs / ddg_html —— DuckDuckGo, 保留给可访问外网的环境
 
 融合策略 (fuse_results):
   a) 各后端并发查询, 取每个后端 top_k 条
-  b) 按 URL 归一化去重(去掉 utm 等跟踪参数)
-  c) 轮流交错合并(round-robin), 保证各引擎结果公平混排
-  d) 对混合结果做简单重排: 标题/摘要与查询词的重叠度 + 多引擎命中加分
+  b) 相关性校验 (_coverage): 某后端 top 结果与查询几乎无词面重叠(如被限流后返回词典条目)
+     则判为答非所问并丢弃, 只保留与查询匹配度达标的后端
+  c) 按 URL 归一化去重(去掉 utm 等跟踪参数)
+  d) 轮流交错合并(round-robin), 保证各引擎结果公平混排
+  e) 对混合结果做简单重排: 标题/摘要与查询词的重叠度 + 多引擎命中加分
 """
 import concurrent.futures as cf
 import re
@@ -213,6 +217,112 @@ def _search_360(query: str, top_k: int, sess=None) -> list[dict]:
     return out
 
 
+_BAIDU_GATE_FILE = None
+
+
+def _baidu_gate_file():
+    global _BAIDU_GATE_FILE
+    if _BAIDU_GATE_FILE is None:
+        import tempfile
+        from pathlib import Path
+        _BAIDU_GATE_FILE = Path(tempfile.gettempdir()) / "dsh_baidu_gate.json"
+    return _BAIDU_GATE_FILE
+
+
+def _baidu_gate_allow(min_gap: float = 2.5) -> bool:
+    """百度反爬很敏感(短时间高频会跳验证码页), 跨进程节流: 保证最小请求间隔 + 冷却期。
+
+    状态写系统临时目录 (只存时间戳, 不含查询词); 冷却中直接跳过百度, 让其它后端顶上。
+    """
+    import json
+    import time
+    try:
+        p = _baidu_gate_file()
+        now = time.time()
+        st = {}
+        if p.exists():
+            st = json.loads(p.read_text(encoding="utf-8") or "{}")
+        if now < float(st.get("cool_until") or 0):
+            return False
+        wait = min_gap - (now - float(st.get("last") or 0))
+        if wait > 0:
+            time.sleep(min(wait, min_gap))
+        st["last"] = time.time()
+        p.write_text(json.dumps(st), encoding="utf-8")
+        return True
+    except Exception:
+        return True
+
+
+def _baidu_gate_cooldown(sec: int = 150):
+    import json
+    import time
+    try:
+        p = _baidu_gate_file()
+        st = {}
+        if p.exists():
+            st = json.loads(p.read_text(encoding="utf-8") or "{}")
+        st["cool_until"] = time.time() + sec
+        p.write_text(json.dumps(st), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _search_baidu(query: str, top_k: int, sess=None) -> list[dict]:
+    """后端: 百度搜索 (爬取 www.baidu.com/s 结果页)
+
+    国内网络最稳的免密钥后端: 中文查询命中率高, 覆盖新闻/百科/知乎/博客。
+    真实 URL 在结果块的 mu 属性里; 失效时退回 a[href] (百度跳转链接, 可被 fetch 跟随)。
+    触发验证码时进入冷却期 (见 _baidu_gate_cooldown), 避免继续撞墙。
+    """
+    if not _baidu_gate_allow():
+        return []
+    s = sess or requests
+    hdr = {"User-Agent": _HEADERS.get("User-Agent", ""),
+           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    try:
+        resp = s.get("https://www.baidu.com/s",
+                     params={"wd": query, "rn": str(max(int(top_k), 10))},
+                     headers=hdr, timeout=config.get("fetch_timeout"))
+        html = resp.text if resp.status_code == 200 else ""
+        if ("wappass" in (resp.url or "") or "安全验证" in html[:4000]
+                or len(html) < 15000):
+            _baidu_gate_cooldown()
+            return []
+        soup = BeautifulSoup(html, "html.parser")
+        out, seen = [], set()
+        blocks = soup.select("div.result.c-container, div.result-op.c-container")
+        for b in blocks:
+            a = b.select_one("h3 a")
+            if not a:
+                continue
+            title = a.get_text(" ", strip=True)
+            mu = (b.get("mu") or "").strip()
+            link = mu if mu.startswith("http") and "baidu.com" not in (urlparse(mu).netloc or "") \
+                else (a.get("href") or "")
+            if not link.startswith("http"):
+                continue
+            sn = (b.select_one(".summary-text_15QGa")
+                  or b.select_one("[class*='summary-text']")
+                  or b.select_one(".c-abstract")
+                  or b.select_one(".cos-line-clamp-2")
+                  or b.select_one(".cos-line-clamp-3"))
+            snip = _clean_snippet(sn.get_text(" ", strip=True)) if sn else ""
+            title = re.sub(r"\s+", " ", title).strip()
+            key = _normalize_url(link)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"title": title, "url": link, "snippet": snip[:300],
+                        "backend": "baidu"})
+            if len(out) >= top_k:
+                break
+        return out
+    except Exception:
+        return []
+
+
 _TAVILY_SESS = None
 
 
@@ -315,6 +425,7 @@ def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
 
 _BACKENDS = {
     "tavily": _search_tavily,
+    "baidu": _search_baidu,
     "ddgs": _search_ddgs,
     "ddg_html": _search_ddg_html,
     "bing_html": _search_bing_html,
@@ -341,6 +452,53 @@ def _normalize_url(url: str) -> str:
                            urlencode(q, doseq=True), ""))
     except Exception:
         return url
+
+
+def _query_units(query: str) -> set:
+    """把查询拆成"相关性单元": 英文单词 + 中文二元组 (去掉虚词)"""
+    units = set()
+    for w in re.findall(r"[a-z0-9][a-z0-9._\-]{1,}", (query or "").lower()):
+        if w not in _GATE_STOP:
+            units.add(w)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", query or ""):
+        for i in range(len(run) - 1):
+            bg = run[i:i + 2]
+            if bg not in _GATE_STOP:
+                units.add(bg)
+    return units
+
+
+_GATE_STOP = {
+    "的", "了", "和", "是", "在", "与", "及", "对", "为", "中", "上", "下", "吗", "呢",
+    "什么", "怎么", "如何", "哪些", "哪个", "多少", "为什么", "是否", "以及", "关于",
+    "the", "of", "and", "in", "to", "a", "an", "for", "on", "is", "are", "was", "were",
+    "with", "by", "at", "from", "as", "or", "that", "this", "be", "it", "its", "which",
+    "what", "who", "when", "where", "how", "why", "did", "does", "do", "has", "have",
+}
+
+
+_GATE_MIN = 0.22   # 平均覆盖率低于此值视为"答非所问"的后端
+
+
+def _coverage(results: list[dict], units: set) -> float:
+    """一组搜索结果与查询的字符重叠覆盖率 (取前 5 条平均)
+
+    典型场景: 搜索引擎被限流时只按查询第一个词返回词典/百科条目 (如问纪录片却返回
+    "European 是什么意思"), 覆盖率会低到 0.1 左右; 正常命中的结果通常 0.3 以上。
+    """
+    if not units or not results:
+        return 1.0
+    covs = []
+    for it in results[:5]:
+        text = (it.get("title", "") + " " + it.get("snippet", "") + " "
+                + it.get("url", "")).lower()
+        covs.append(sum(1 for u in units if u in text) / len(units))
+    return sum(covs) / len(covs)
+
+
+def _gate_relevant(results: list[dict], units: set, threshold: float = _GATE_MIN) -> list[dict]:
+    """单后端结果过滤 (覆盖率不达标则整体丢弃)"""
+    return results if _coverage(results, units) >= threshold else []
 
 
 def fuse_results(all_results: list[list[dict]], query: str) -> list[dict]:
@@ -431,6 +589,9 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
         elif tag == "tavily":
             # 付费 API 只跑直连一次(不重复请求烧额度); 直连不可达时 _search_tavily 自行降级
             jobs.append((tag, fn, q, _get_session(False)))
+        elif tag == "baidu":
+            # 百度对高频请求会跳验证码: 只跑直连一次, 靠 _baidu_gate_allow 跨进程节流
+            jobs.append((f"{tag}@direct", fn, q, _get_session(False)))
         else:
             jobs.append((f"{tag}@direct", fn, q, _get_session(False)))
             jobs.append((f"{tag}@proxy", fn, q, _get_session(True)))
@@ -440,12 +601,15 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
     #  只因偶尔慢一点就被提前返回截掉, 会明显拉低检索质量)
     used, all_results = set(), []
     pool = cf.ThreadPoolExecutor(max_workers=max(len(jobs), 4))
-    futs = {pool.submit(fn, q, top_k, sess): label
+    futs = {pool.submit(fn, q, top_k, sess): (label, q)
             for label, fn, q, sess in jobs}
     deadline = time.time() + 10
     fast_exit = time.time() + 4
     tavily_wait = time.time() + 7
     pending = set(futs)
+    units_cache = {}
+    scored = []          # (覆盖率, 后端名, 结果列表)
+    good = set()         # 覆盖率已达到可用门槛的后端
     while pending and time.time() < deadline:
         done, pending = cf.wait(pending, timeout=1.5,
                                 return_when=cf.FIRST_COMPLETED)
@@ -454,14 +618,37 @@ def web_search_items(query: str, top_k: int | None = None) -> list[dict]:
                 r = f.result(timeout=1)
             except Exception:
                 r = []
-            if r:
-                used.add(futs[f].split("@")[0])
-                all_results.append(r)
-        if len(used) >= 2 and time.time() > fast_exit:
-            tav_pending = any(futs[f] == "tavily" for f in pending)
+            label, q = futs[f]
+            if not r:
+                continue
+            units = units_cache.setdefault(q, _query_units(q))
+            cov = _coverage(r, units)
+            scored.append((cov, label.split("@")[0], r))
+            if cov >= _GATE_MIN:
+                good.add(label.split("@")[0])
+        # 已有达标后端(或已收到多路结果)且过了 4s: 提前返回
+        # (Tavily 还在跑时多等一会儿: 它的结果质量最高, 通常 1~2.5s 就回)
+        if (good or len(scored) >= 2) and time.time() > fast_exit:
+            tav_pending = any(futs[f][0].split("@")[0] == "tavily" for f in pending)
             if not tav_pending or time.time() > tavily_wait:
-                break  # 不再等挂起/限流的后端
+                break
     pool.shutdown(wait=False, cancel_futures=True)
+
+    # 结果相关性校验: 只保留与查询词面重叠达标的后端 (相对最佳后端 55% 以上);
+    # 若全部不达标, 保留相对最好的一个 (除非连它也完全是答非所问) —— 好过直接报"无结果"
+    if scored:
+        best = max(x[0] for x in scored)
+        keep_min = max(_GATE_MIN, best * 0.55)
+        kept = {}
+        for cov, name, r in scored:
+            if cov >= keep_min and len(r) > len(kept.get(name, [])):
+                kept[name] = r
+        if not kept and best >= 0.14:
+            cov, name, r = max(scored, key=lambda x: x[0])
+            kept[name] = r
+        for name, r in kept.items():
+            used.add(name)
+            all_results.append(r)
 
     fused = fuse_results(all_results, query)[: top_k * 2]
     for it in fused:
@@ -483,4 +670,12 @@ def web_search(query: str, top_k: int | None = None) -> str:
         lines.append(f"   链接: {it['url']}")
         if it["snippet"]:
             lines.append(f"   摘要: {it['snippet'][:150]}")
+    try:
+        cov = _coverage(fused, _query_units(query))
+        if cov < 0.3 and len(fused) <= 8:
+            lines.append("(提示: 以上结果与查询的匹配度偏低, 若没有直接相关的条目, "
+                         "建议换更具体的关键词(去掉过泛的词/换同义表述)再搜一次, "
+                         "或直接读取其中看起来最相关的链接)" )
+    except Exception:
+        pass
     return "\n".join(lines)
