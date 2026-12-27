@@ -66,7 +66,17 @@ SKILLS: dict[str, str] = {
    题目若问"第一作者"按列表顺序作答, 若有共同一作要一并说明。
 4. 中文论文注意作者姓名顺序(姓在前)与英文写法(名在前姓在后)的对应。
 5. 期刊/会议名称用官方全称或题目要求的形式; 年份以正式出版年为准(预印本与正刊可能不同)。
-6. 结构化数据接口(如 Crossref/OpenAlex 的 JSON)可以直接 web_fetch, 返回的是原始 JSON。""",
+6. 结构化数据接口(Crossref/OpenAlex 的 JSON)可直接 web_fetch, 返回原始 JSON, 按字段读即可:
+   - 已知标题: https://api.openalex.org/works?search=<标题关键词>&per-page=5
+     → results[].authorships[0].author.display_name 即第一作者, institutions 为作者机构;
+   - 只知道"机构 + 期刊 + 主题": 先拿 id 再过滤, 一次就能拿到作者列表(比网页搜索稳):
+     https://api.openalex.org/institutions?search=<机构名>   → id 形如 I25355098
+     https://api.openalex.org/sources?search=<期刊名>        → id 形如 S13144211
+     https://api.openalex.org/works?filter=primary_location.source.id:<S>,authorships.institutions.lineage:<I>&search=<主题关键词>&per-page=10
+     注意用 authorships.institutions.lineage(含下属学院), 用 .id 会漏掉;
+   - Crossref 备用: https://api.crossref.org/works?query=<关键词>&filter=container-title:<期刊名>&rows=10
+     (author[0] 为第一作者; affiliation 常缺失; 响应慢, 失败就换 OpenAlex)。
+   搜不到时换同义关键词(如 target detection → object detection), 或去掉期刊/机构限制先定位论文。""",
 
     "video-stats": """# 视频频道统计
 
@@ -87,6 +97,20 @@ SKILLS: dict[str, str] = {
    4~8 字, 如 桥梁工程 / 临床医学 / 学前教育 / 金融科技), 不要只写大而空的上位词, 也不要把类别
    拆成"XX领域(具体方向为…)"的解释, 更不要用"XX题材纪录片 / XX类视频"这类只描述体裁的说法——
    题目问的是内容所属的学科或行业领域。""",
+
+    "list-image-post": """# 榜单 / 名单类微博帖（互动榜、中奖名单、排名）
+
+适用: 问某微博博主某月公布的粉丝互动榜/中奖名单/排行榜里第一名(或某名次)是谁。
+
+1. 先搜 "<博主名> <月份> 互动榜" 或 "<博主名> 榜单/名单"; 结果里的
+   www.sina.cn/media/<uid> (新浪新闻镜像) 或 weibo.com/u/<uid> 都能用 web_fetch 打开 ——
+   微博原站有登录墙, 系统会自动改读新浪新闻镜像的该账号时间线(最近 100 条)。
+2. 时间线很长: 再调一次 web_fetch 并带 focus 参数(如 "11月互动榜 上榜")。命中片段后面会附
+   "(该条目链接: https://www.sina.cn/news/detail/<mid>.html)", 用它打开该条微博的详情页。
+   详情页正文通常只有几句话(奖品/规则), 真正的名单在 [页面图片链接] 里的配图。
+3. 用 view_image 看那张配图(文字小就带 region 裁剪放大), 读出榜单上第 1 名的昵称。
+4. 昵称按图片原文逐字抄写(含英文/符号), 不要把奖品名、博主名、评论区昵称当成上榜粉丝。
+5. 找不到某月榜单时, 确认镜像时间线是否已翻不到该月(只保留最近 100 条); 找不到就明说, 不要编。""",
 
     "cross-check": """# 多来源交叉核实
 

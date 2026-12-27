@@ -173,6 +173,20 @@ def _clean(soup: BeautifulSoup) -> None:
             if len(txt) >= 200 or tag.find("table"):
                 continue
         tag.decompose()
+    # 头像/图标/徽标类小图(按 class/id 命名判断, 含父级容器名如 avatar-wrapper)不是正文配图,
+    # 去掉以免挤占图片列表
+    _AVATAR_RE = re.compile(r"(ava|avatar|portrait|icon|logo|emoji|qrcode|badge|vip)", re.I)
+    for img in soup.find_all("img"):
+        names = [" ".join(img.get("class") or []), img.get("id") or ""]
+        par = img.parent
+        for _ in range(2):
+            if par is None or par.name in ("body", "html"):
+                break
+            names.append(" ".join(par.get("class") or []))
+            names.append(par.get("id") or "")
+            par = par.parent
+        if _AVATAR_RE.search(" ".join(names)):
+            img.decompose()
     for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
         c.extract()
 
@@ -231,6 +245,43 @@ def _tag_to_md(tag: Tag, base_url: str) -> str:
                 "thead", "span", "blockquote"):
         return "\n" + children + "\n" if children else ""
     return children
+
+
+_NAV_ITEM_RE = re.compile(r"^\s*[-*]\s+\[([^\]]{1,24})\]\(([^)\s]+)\)\s*$")
+
+
+def _collapse_nav(md: str) -> str:
+    """把整块"纯导航菜单"折叠成一行
+
+    不少站点(高校/政府 CMS)把整站栏目菜单做成 <ul><li><a> 列表, 转成 Markdown 后
+    占掉几千字符, 真正正文反而被挤到后面/被截断。判据: 连续 >= 8 条"短文本(<=16字)链接"
+    的列表项(允许空行分隔), 视为导航菜单; 新闻/公告列表标题通常更长, 不会被折叠。
+    """
+    lines = md.split("\n")
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        if not _NAV_ITEM_RE.match(lines[i]):
+            out.append(lines[i])
+            i += 1
+            continue
+        names, j = [], i
+        while j < n:
+            if not lines[j].strip():
+                j += 1
+                continue
+            mm = _NAV_ITEM_RE.match(lines[j])
+            if not mm:
+                break
+            names.append(mm.group(1).strip())
+            j += 1
+        if len(names) >= 8:
+            keep = " / ".join(names[:6]) + (" …" if len(names) > 6 else "")
+            out.append(f"（已折叠本页导航菜单 {len(names)} 项链接: {keep}）")
+            i = j
+        else:
+            out.extend(lines[i:j])
+            i = j
+    return "\n".join(out)
 
 
 def _pdf_to_text(data: bytes) -> str:
@@ -294,10 +345,18 @@ def _weibo_post_mid(url: str) -> str:
 
 
 def _weibo_mirror(url: str) -> str:
-    """微博正文页反爬到拿不到正文时, 返回同一微博的新浪新闻公开转载页链接(正文 + 配图);
-    不是微博帖子链接则返回空串"""
+    """微博直连常被访客/登录系统拦截, 改读同一内容的新浪公开镜像页:
+    - 单条帖子 -> https://www.sina.cn/news/detail/<mid>.html (正文 + 配图)
+    - 账号主页 -> https://www.sina.cn/media/<uid> (服务端直出的该账号微博时间线)
+    不是微博链接则返回空串"""
     mid = _weibo_post_mid(url)
-    return f"https://www.sina.cn/news/detail/{mid}.html" if mid else ""
+    if mid:
+        return f"https://www.sina.cn/news/detail/{mid}.html"
+    m = re.search(r"(?:weibo\.com/(?:u/|p/100505)?|m\.weibo\.cn/(?:profile/|u/)?)"
+                  r"(\d{6,12})(?:/?(?:home)?)?(?:[/?#]|$)", url or "")
+    if m:
+        return f"https://www.sina.cn/media/{m.group(1)}"
+    return ""
 
 
 def _focus_clip(md: str, focus: str, budget: int) -> tuple[str, str]:
@@ -326,11 +385,22 @@ def _focus_clip(md: str, focus: str, budget: int) -> tuple[str, str]:
     if scored:
         top = [x for x in scored if x[0] == scored[0][0]][:2]
         parts = []
-        for _, _, _, p in top:
+        for _, _, idx, p in top:
             pl = p.lower()
             pos = min(pl.find(t.lower()) for t in terms if t.lower() in pl)
             a, b = max(0, pos - 120), min(len(p), pos + 280)
-            parts.append(p[a:b].strip())
+            seg = p[a:b].strip()
+            # 条目常被整块包成 markdown 链接(卡片的 href 在块末尾): 摘出的段里带不上链接,
+            # 向后找几段把该条目的详情链接补上, 便于据此打开详情页
+            um = re.search(r"\]\((https?://[^)\s]+)\)", p)
+            if not um:
+                for q in paras[idx + 1: idx + 4]:
+                    um = re.search(r"\]\((https?://[^)\s]+)\)", q)
+                    if um:
+                        break
+            if um and um.group(1) not in seg:
+                seg += f"\n(该条目链接: {um.group(1)})"
+            parts.append(seg)
         excerpt = "\n...\n".join(parts)[:1500]
     head_part = md[: int(budget * 0.25)]
     room = budget - len(head_part) - len(excerpt) - 220
@@ -491,8 +561,19 @@ def fetch_markdown(url: str, max_chars: int | None = None, _depth: int = 0,
     forms_note = _search_forms(soup)
     _clean(soup)
 
-    # 正文优先取 article/main, 否则退回 body
-    root = soup.find("article") or soup.find("main") or soup.body or soup
+    # 正文优先取 main/article, 否则退回 body
+    # 注意: 聚合页(微博镜像/新闻列表)会并列多个 <article>, 只取第一篇会丢掉其余内容;
+    # 这时上溯到同时包含全部 <article> 的公共容器
+    arts = soup.find_all("article")
+    if len(arts) > 1:
+        root = arts[0].parent
+        while root is not None and len(root.find_all("article")) < len(arts):
+            root = root.parent
+        root = root or soup.body or soup
+    elif len(arts) == 1:
+        root = arts[0]
+    else:
+        root = soup.find("main") or soup.body or soup
     md = _tag_to_md(root, url)
 
     # 压缩多余空行; 去掉零宽字符(Word 导出的网页常把"2017年6月30日"拆成带 \u200b 的碎片)
@@ -501,6 +582,7 @@ def fetch_markdown(url: str, max_chars: int | None = None, _depth: int = 0,
     # Word 导出网页常把每个字单独包 <strong>, 产生 "**2017****年****6****月**" 这种碎片: 合并
     md = re.sub(r"\*\*+\s*\*\*+", "", md)
     md = re.sub(r"\n{3,}", "\n\n", md).strip()
+    md = _collapse_nav(md).strip()   # 整站栏目菜单折叠成一行, 别把正文挤掉
     if not md:
         # 微博正文页只吐 JS 壳/访客页(含跳转后的最终地址): 改抓同一微博的新浪转载页
         mir = _weibo_mirror(resp.url or url) or _weibo_mirror(url)

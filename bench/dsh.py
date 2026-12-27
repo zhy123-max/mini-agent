@@ -99,7 +99,9 @@ BENCH_SYSTEM = (
     "1. 先读懂题目: 明确要交出的具体值(名称/数字/日期/编号/比例)以及判定口径。\n"
     "2. 检索定位: 用 web_search 找到最可能包含答案的页面, 一手来源优先; "
     "搜索结果不相关或被限流时, 可直接抓取该机构/站点官网首页(web_fetch), "
-    "利用页面里的站内搜索表单或导航链接继续查找, 或用 site:域名 限定搜索。\n"
+    "利用页面里的站内搜索表单或导航链接继续查找, 或用 site:域名 限定搜索。"
+    "论文/作者/期刊类信息可直接调 OpenAlex、Crossref 的公开检索接口(用法见 read_skill 的 "
+    "paper-metadata 手册), 比网页搜索更快拿到作者顺序与机构。\n"
     "3. 读取核实: 用 web_fetch 打开页面读原文; 抓取失败、正文为空/只有脚本壳或明显残缺时, "
     "改用 web_extract(云阅读服务)再读一次。页面很长(返回末尾提示已截断)时, 带上 web_fetch 的 "
     "focus 参数(想找的数字/字段/术语)再读一次, 它会摘出命中片段。页面里的图表/截图用 view_image 查看, "
@@ -109,7 +111,8 @@ BENCH_SYSTEM = (
     "5. 作答: 第一句直接给出答案本身, 逐项列出题目要求的具体值, 简短准确。\n"
     "工具与技能:\n"
     "- 遇到特定类型的任务(图表读数、列表统计、人物/账号主页字段、论文信息、视频频道统计、"
-    f"多来源核实)且不确定稳妥做法时, 先调用 read_skill 读取对应手册({_SKILL_LIST})再动手。\n"
+    "榜单/名单类微博帖、多来源核实)且不确定稳妥做法时, 先调用 read_skill 读取对应手册"
+    f"({_SKILL_LIST})再动手。\n"
     "- 时间有限: 通常 1~2 次搜索加 1~3 次读取足够; 同一来源失败不要反复重试, 换来源或换工具。"
     "已读过的页面不要用 # 锚点或猜测参数重复打开; 页面里的表格/更新日志/链接通常已在返回正文中, "
     "仔细读完再决定下一步。"
@@ -1107,6 +1110,15 @@ def _looks_like_garbage_answer(text: str, prompt: str = "") -> bool:
     if re.match(r"^(Searched the web|Web search results|Search results|Results are below|"
                 r"Here are the (search )?results|Result\s*1\s*:)", t, re.I) or (
             re.search(r"Result\s*1\s*:", t) and re.search(r"Result\s*2\s*:", t)):
+        return True
+    # 4f) 把工具调用格式当成答案: "/web_search {...}"、'web_fetch(...)' 等
+    if re.search(r"(?m)^\s*/?(web_search|web_fetch|web_extract|crawl_list|crawl_site|"
+                 r"view_image|chart_read|read_skill)\b\s*[\(\{]", t) \
+            and len(re.findall(r"[\u4e00-\u9fff]", t)) < 80:
+        return True
+    # 4g) 本地检索兜底拼接文本(结果节选/多引擎摘要模板), 不是对题目的作答
+    if re.match(r"^(根据本轮检索结果\(节选\)|基于本地多引擎检索|以上由离线检索自动生成)", t) \
+            or "(以上为检索信息节选)" in t or "(以上由离线检索自动生成)" in t:
         return True
     # 4d) 转述/朗读页面而不是作答: "有趣的是，这个页面似乎提到：…"
     head = t[:40]

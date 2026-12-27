@@ -329,6 +329,14 @@ def analyze_bytes(raw: bytes) -> str:
             cmp_txt = f"曲线B较高(+{d:.1f}px)"
         rows.append(f"{k + 1} | {fstr} | " +
                     " | ".join(f"{v:.1f}" for v in vals) + f" | {cmp_txt}")
+    # 结论摘要放在表格之前: 表格 30 行较长, 先给结论避免模型漏读末尾的汇总行
+    if higher:
+        head_sum = [f">>> 像素级结论: 曲线A 高于 曲线B 的节点序号 k = {higher} (节点序号 k 从 1 开始, "
+                    f"与下表首列一致; 换算到横轴刻度请用相对刻度位置 × 刻度间隔)"]
+    else:
+        head_sum = [">>> 像素级结论: 曲线A 在所有节点上都不高于 曲线B"]
+    idx_tbl = next((i for i, l in enumerate(lines) if l.startswith("逐点读数表")), len(lines))
+    lines[idx_tbl:idx_tbl] = head_sum
     lines.extend(rows)
     if higher:
         lines.append(f"曲线A 高于 曲线B 的节点序号 k: {higher}")
