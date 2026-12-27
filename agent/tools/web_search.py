@@ -240,12 +240,16 @@ def _get_tavily_session() -> requests.Session:
     return _TAVILY_SESS
 
 
+_TAVILY_QUOTA_DEAD = False   # 本进程内 Tavily 额度耗尽(432/433)后不再重复请求
+
+
 def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
     """后端: Tavily 官方搜索 API (POST https://api.tavily.com/search)
     需要 config.tavily_api_key 或环境变量 TAVILY_API_KEY, 未配置时静默跳过"""
+    global _TAVILY_QUOTA_DEAD
     import time
     key = (config.get("tavily_api_key") or "").strip()
-    if not key:
+    if not key or _TAVILY_QUOTA_DEAD:
         return []
     payload = {
         "query": query,
@@ -280,6 +284,9 @@ def _search_tavily(query: str, top_k: int, sess=None) -> list[dict]:
             errs.append(f"{type(e).__name__}:{str(e)[:100]}")
             r = None
     dt = time.time() - t0
+    if r is not None and r.status_code in (432, 433):
+        _TAVILY_QUOTA_DEAD = True
+        _tavily_log(f"{dt:.1f}s QUOTA {r.status_code} 额度耗尽, 本进程后续跳过 Tavily")
     if r is None or r.status_code != 200:
         _tavily_log(f"{dt:.1f}s FAIL {' | '.join(errs)}")
         return []
