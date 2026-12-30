@@ -51,7 +51,10 @@ CA_KEYS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
 MAX_ROUNDS = 7
 MODEL_TIMEOUT = 45
 # 单题总时间预算(秒): 平台每题限时 180s, 留足余量保证强制收尾后还能输出答案
-BENCH_BUDGET = 140
+BENCH_BUDGET = 158
+# 收尾预留(秒): 工作(检索/抓取)阶段必须在此之前停手, 给"整理已收集信息并作答"的
+# 模型调用留出足够时间; 否则慢网关下收尾调用只剩几秒, 必然 ReadTimeout 只能吐垃圾兜底
+FINAL_RESERVE = 34
 # 单个工具调用的硬上限(秒): 慢站/挂死请求直接放弃, 不拖垮整题
 # web_fetch 28s: 部分海外站点单次响应就要 8~10s, 403 后移动 UA 重试还要再等一次
 TOOL_LIMITS = {"web_search": 14, "web_fetch": 28, "web_extract": 26,
@@ -829,7 +832,9 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
     started = time.time()
     if deadline is None:
         deadline = started + BENCH_BUDGET
-    trace.assistant(f"[budget] 单题时间预算 {deadline - started:.0f}s")
+    work_deadline = deadline - FINAL_RESERVE  # 工作阶段截止: 之后必须进入收尾作答
+    trace.assistant(f"[budget] 单题时间预算 {deadline - started:.0f}s"
+                    f" (收尾预留 {FINAL_RESERVE}s)")
     messages = [{"role": "system", "content": BENCH_SYSTEM},
                 {"role": "user", "content": user_content(prompt)}]
     trace.user(prompt)
@@ -840,12 +845,12 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
     view_images = []  # 本轮已加载的 view_image 图片 parts(收尾时仍可看图)
     viewed_urls = set()  # 已查看过的图片链接, 防止重复看同一张图耗光时间
     for _round in range(MAX_ROUNDS):
-        if deadline - time.time() < 15:
+        if work_deadline - time.time() < 8:
             trace.assistant("[soft_deadline] 时间将到, 强制收尾")
             break
 
         choice = model_call(baseurl, key, messages, ALL_TOOLS, trace,
-                            deadline=deadline - 3)
+                            deadline=work_deadline)
         msg = choice.get("message", {})
         tool_calls = msg.get("tool_calls") or []
 
@@ -866,6 +871,12 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                 "逐项列出题目要求的具体值, 严禁输出思考过程和任何工具调用格式。"})
             final = ""
             continue
+
+        # 模型仍想调工具, 但剩余工作时间已不足以执行一轮工具: 放弃工具调用, 直接进入收尾作答
+        if work_deadline - time.time() < 10:
+            trace.assistant("[soft_deadline] 剩余时间不足以执行工具调用, 转入收尾作答")
+            final = ""
+            break
 
         messages.append({"role": "assistant",
                          "content": _clean_answer(msg.get("content") or ""),
@@ -889,14 +900,14 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                     img_parts = None
                 else:
                     result, img_parts = _view_image_tool(
-                        args, deadline=deadline - 3)
+                        args, deadline=work_deadline - 2)
                     if vkey:
                         viewed_urls.add(vkey)
                 if img_parts:
                     pending_images.append(img_parts)
                     view_images.append(img_parts)
             else:
-                result = run_tools_direct(name, args, deadline=deadline - 3)
+                result = run_tools_direct(name, args, deadline=work_deadline - 2)
                 # 短图文页(如微博/公告截图帖): 正文极短且只带一张图时自动看图
                 if name == "web_fetch":
                     auto_u = _auto_page_image(result)
@@ -906,7 +917,7 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
                             {"url": auto_u,
                              "question": "这是页面正文配图(榜单/截图/图表), "
                                          "请识别其中的文字与数据用于作答。"},
-                            deadline=deadline - 3)
+                            deadline=work_deadline - 2)
                         trace.assistant(
                             f"[auto_view_image] {auto_u[:160]} -> {ares[:100]}")
                         if aparts:
@@ -920,6 +931,12 @@ def agent_loop(baseurl: str, key: str, prompt: str, trace: Trace,
         # 工具消息之后追加图片消息(OpenAI 协议: tool 消息须紧跟 assistant tool_calls)
         for parts in pending_images:
             messages.append({"role": "user", "content": parts})
+        # 工作时间所剩不多: 提醒模型收手, 下一轮直接作答
+        rem_work = work_deadline - time.time()
+        if rem_work < 45:
+            messages.append({"role": "user", "content":
+                f"[时间提示] 本轮剩余约 {max(1, int(rem_work))} 秒, 请立即基于已收集的信息"
+                "直接输出最终答案(第一句就给出题目要求的具体值), 不要再调用任何工具。"})
     else:
         # 轮数耗尽: 绝不能拿工具结果当答案, 强制模型给最终回答
         trace.assistant("[rounds_exhausted] 强制收尾")
@@ -980,10 +997,19 @@ def local_fallback(prompt: str, trace: Trace, tool_log=None) -> str:
         kw = re.sub(r"\s+", " ", kw).strip("，,。；;、 \n") or prompt[:60]
         with direct_network():
             items = web_search.web_search_items(kw)
+        # 兜底查询词往往就是整段题目 -> 检索为空; 截取开头几个词再搜一次
+        if not items and len(kw) > 24:
+            words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]+", kw)
+            short_kw = (" ".join(words[:7]) if len(words) >= 3 else kw[:20]).strip()
+            if short_kw and short_kw != kw:
+                with direct_network():
+                    items = web_search.web_search_items(short_kw)
+                if items:
+                    kw = short_kw
         trace.tool("web_search", {"query": kw},
                    json.dumps(items, ensure_ascii=False)[:1500])
         if not items:
-            return f"未检索到与「{kw}」直接相关的信息。"
+            return f"未检索到与「{kw[:40]}」直接相关的信息。"
         lines = [f"基于本地多引擎检索, 关于「{kw}」的信息:"]
         for i, it in enumerate(items[:4], 1):
             lines.append(f"{i}. {it['title']}: {it['snippet'][:100]}"
